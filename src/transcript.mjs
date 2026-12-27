@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizeWorkspacePath, safeReaddir, safeResolvePath } from './paths.mjs';
+import { StringDecoder } from 'node:string_decoder';
+import { looksBinaryBuffer, normalizeWorkspacePath, safeReaddir, safeResolvePath } from './paths.mjs';
 import {
   PEM_BEGIN_RE,
   PEM_END_RE,
-  hasUnclosedPrivateKeyBlock,
   redactObjectStrings,
   redactSecrets,
 } from './redact.mjs';
@@ -229,9 +229,14 @@ export async function streamBoundedLines(
   let stoppedEarly = false;
   let hitByteCap = false;
 
-  async function flushCurrentLine() {
-    if (lineTotalBytes === 0 && lineChunks.length === 0) return true;
-    let buf = lineChunks.length === 1 ? lineChunks[0] : Buffer.concat(lineChunks, lineBufferedBytes);
+  async function flushCurrentLine(fromNewline) {
+    if (!fromNewline && lineTotalBytes === 0 && lineChunks.length === 0) return true;
+    let buf =
+      lineChunks.length === 0
+        ? Buffer.alloc(0)
+        : lineChunks.length === 1
+          ? lineChunks[0]
+          : Buffer.concat(lineChunks, lineBufferedBytes);
     // Strip trailing CR if CRLF
     if (!lineOversized && buf.length > 0 && buf[buf.length - 1] === 0x0d) {
       buf = buf.subarray(0, buf.length - 1);
@@ -314,7 +319,7 @@ export async function streamBoundedLines(
             break;
           }
           appendSegment(chunk.subarray(start, nlPos));
-          const ok = await flushCurrentLine();
+          const ok = await flushCurrentLine(true);
           if (!ok) {
             stream.destroy();
             break outer;
@@ -336,7 +341,7 @@ export async function streamBoundedLines(
   }
 
   if (!stoppedEarly && (lineTotalBytes > 0 || lineChunks.length > 0)) {
-    await flushCurrentLine();
+    await flushCurrentLine(false);
   }
 
   return {
@@ -616,16 +621,31 @@ function extractJsonStringPrefix(src, startIdx, maxRawChars = 8192) {
 }
 
 /**
+ * Extract lightweight step header metadata from the opening prefix of an oversized JSONL line.
+ */
+function parseLineHeaderMeta(prefixText, lineIndex) {
+  const head = prefixText.length > 4096 ? prefixText.slice(0, 4096) : prefixText;
+  const stepMatch = /"step_index"\s*:\s*(-?\d+)/.exec(head);
+  const sourceMatch = /"source"\s*:\s*"([^"\\]{1,64})"/.exec(head);
+  const typeMatch = /"type"\s*:\s*"([^"\\]{1,64})"/.exec(head);
+  const statusMatch = /"status"\s*:\s*"([^"\\]{1,64})"/.exec(head);
+  const createdMatch = /"created_at"\s*:\s*"([^"\\]{1,64})"/.exec(head);
+  return {
+    stepIndex: stepMatch ? Number.parseInt(stepMatch[1], 10) : lineIndex,
+    source: capShortMeta(sourceMatch?.[1], 64, 'UNKNOWN'),
+    type: capShortMeta(typeMatch?.[1], 64, 'UNKNOWN'),
+    status: capShortMeta(statusMatch?.[1], 64, undefined),
+    createdAt: capShortMeta(createdMatch?.[1], 64, undefined),
+  };
+}
+
+/**
  * Best-effort lightweight field extraction from an oversized JSONL line prefix.
  * Redacts a wide unescaped window (8 KiB) BEFORE truncating to 600 chars so secrets near
  * the truncation boundary are never partially leaked.
  */
 function parseOversizedLinePrefix(prefixText, lineIndex, byteLength) {
-  const stepMatch = /"step_index"\s*:\s*(-?\d+)/.exec(prefixText);
-  const sourceMatch = /"source"\s*:\s*"([^"\\]{1,64})"/.exec(prefixText);
-  const typeMatch = /"type"\s*:\s*"([^"\\]{1,64})"/.exec(prefixText);
-  const statusMatch = /"status"\s*:\s*"([^"\\]{1,64})"/.exec(prefixText);
-  const createdMatch = /"created_at"\s*:\s*"([^"\\]{1,64})"/.exec(prefixText);
+  const meta = parseLineHeaderMeta(prefixText, lineIndex);
 
   let preview = `[Oversized transcript line (${byteLength} bytes) truncated to stay within memory limits]`;
   const contentStart = prefixText.indexOf('"content"');
@@ -647,11 +667,11 @@ function parseOversizedLinePrefix(prefixText, lineIndex, byteLength) {
     oversized: true,
     lineIndex,
     byteLength,
-    stepIndex: stepMatch ? Number.parseInt(stepMatch[1], 10) : lineIndex,
-    source: capShortMeta(sourceMatch?.[1], 64, 'UNKNOWN'),
-    type: capShortMeta(typeMatch?.[1], 64, 'UNKNOWN'),
-    status: capShortMeta(statusMatch?.[1], 64, undefined),
-    createdAt: capShortMeta(createdMatch?.[1], 64, undefined),
+    stepIndex: meta.stepIndex,
+    source: meta.source,
+    type: meta.type,
+    status: meta.status,
+    createdAt: meta.createdAt,
     content: preview,
     rawContent: preview,
     thinking: '',
@@ -1173,20 +1193,53 @@ export async function readTranscriptTurns(
 }
 
 /**
- * Extract a bounded snippet around a match index inside text.
+ * Extract a bounded snippet around a match index inside text, strictly <= maxSnippetChars
+ * while preserving the entire matched phrase whenever it fits within maxSnippetChars.
  */
 export function buildSnippet(text, matchIndex, queryLength, maxSnippetChars = 240) {
-  const half = Math.max(20, Math.floor((maxSnippetChars - queryLength) / 2));
-  const start = Math.max(0, matchIndex - half);
-  const end = Math.min(text.length, start + maxSnippetChars);
-  const adjustedStart = Math.max(0, end - maxSnippetChars);
-  let snippet = text.slice(adjustedStart, end).replace(/\s+/g, ' ').trim();
-  if (adjustedStart > 0) snippet = `...${snippet}`;
-  if (end < text.length) snippet = `${snippet}...`;
-  if (snippet.length > maxSnippetChars + 6) {
-    snippet = `${snippet.slice(0, maxSnippetChars)}...`;
+  if (!text || maxSnippetChars <= 0) return '';
+  const safeMatch = Math.max(0, Math.min(text.length, matchIndex));
+  const safeQueryLen = Math.max(0, Math.min(text.length - safeMatch, queryLength));
+
+  if (text.length <= maxSnippetChars) {
+    return text.replace(/\s+/g, ' ').trim().slice(0, maxSnippetChars);
   }
-  return snippet;
+
+  if (safeQueryLen >= maxSnippetChars) {
+    return text.slice(safeMatch, safeMatch + maxSnippetChars).replace(/\s+/g, ' ').trim().slice(0, maxSnippetChars);
+  }
+
+  // Reserve room for leading/trailing ellipses first so the match itself is never clipped
+  const ellipsisReserve = Math.min(6, Math.max(0, maxSnippetChars - safeQueryLen));
+  const innerBudget = Math.max(safeQueryLen, maxSnippetChars - ellipsisReserve);
+  const slack = Math.max(0, innerBudget - safeQueryLen);
+  const lead = Math.floor(slack / 2);
+
+  let start = Math.max(0, safeMatch - lead);
+  let end = Math.min(text.length, start + innerBudget);
+  start = Math.max(0, end - innerBudget);
+
+  // If one side touches a text boundary, spend only the needed ellipsis reserve on the other side
+  const needLead = start > 0;
+  const needTrail = end < text.length;
+  const actualReserve = (needLead ? 3 : 0) + (needTrail ? 3 : 0);
+  const finalInnerCap = Math.max(safeQueryLen, maxSnippetChars - actualReserve);
+  if (end - start > finalInnerCap) {
+    const trimSlack = Math.max(0, finalInnerCap - safeQueryLen);
+    const trimLead = Math.floor(trimSlack / 2);
+    start = Math.max(0, safeMatch - trimLead);
+    end = Math.min(text.length, start + finalInnerCap);
+    start = Math.max(0, end - finalInnerCap);
+  }
+
+  let body = text.slice(start, end).replace(/\s+/g, ' ').trim();
+  const prefix = start > 0 && body.length + 3 <= maxSnippetChars ? '...' : '';
+  const suffix = end < text.length && prefix.length + body.length + 3 <= maxSnippetChars ? '...' : '';
+  const maxBodyLen = maxSnippetChars - prefix.length - suffix.length;
+  if (body.length > maxBodyLen) {
+    body = body.slice(0, Math.max(0, maxBodyLen));
+  }
+  return `${prefix}${body}${suffix}`;
 }
 
 /**
@@ -1235,32 +1288,24 @@ function stripStreamingPrivateKeyBlocks(chunkStr, inBlock) {
 }
 
 /**
- * Streaming search inside a single session transcript.
- * Suppresses matches inside redacted secrets and cross-chunk PEM blocks so search cannot act as an oracle.
+ * Create a reusable stateful PEM-aware chunked text matcher shared by oversized transcript lines
+ * and long artifact lines. Scans arbitrarily large lines continuously from byte 0 in bounded 64 KiB
+ * overlapping windows with zero blind spots.
  */
-export async function searchTranscript(
-  source,
-  query,
-  { caseSensitive = false, maxMatches = 3, maxSnippetChars = 240 } = {}
-) {
-  const matches = [];
-  if (!source || !source.files || source.files.length === 0 || !query) {
-    return matches;
-  }
-
+function createPemChunkSearcher(query, { caseSensitive = false, maxSnippetChars = 240 } = {}) {
   const needle = caseSensitive ? query : query.toLowerCase();
   const overlapSize = Math.min(1024, Math.max(128, query.length + 256));
-  let overflowTail = '';
-  let overflowPemTail = '';
-  let inOverflowPrivateKeyBlock = false;
-  let overflowMatchedLine = -1;
+  const windowSize = 64 * 1024;
 
-  function findMatchInText(rawText) {
+  let inPrivateKeyBlock = false;
+  let overlapTail = '';
+  let pemTail = '';
+
+  function matchRedactedText(rawText) {
     if (!rawText) return null;
     const rawHaystack = caseSensitive ? rawText : rawText.toLowerCase();
     if (rawHaystack.indexOf(needle) === -1) return null;
 
-    // Redact full candidate text before confirming match and building snippet
     const redacted = redactSecrets(rawText);
     const cleanHaystack = caseSensitive ? redacted : redacted.toLowerCase();
     const idx = cleanHaystack.indexOf(needle);
@@ -1269,14 +1314,90 @@ export async function searchTranscript(
     return buildSnippet(redacted, idx, query.length, maxSnippetChars);
   }
 
-  await streamBoundedLines(
+  function scanWindow(rawPiece) {
+    const combined = (inPrivateKeyBlock ? pemTail : overlapTail) + rawPiece;
+    const { safeText, nextInBlock, nextPemTail } = stripStreamingPrivateKeyBlocks(
+      combined,
+      inPrivateKeyBlock
+    );
+    inPrivateKeyBlock = nextInBlock;
+    pemTail = nextPemTail;
+
+    let snippet = null;
+    if (safeText) {
+      snippet = matchRedactedText(safeText);
+      overlapTail = !nextInBlock
+        ? safeText.length > overlapSize
+          ? safeText.slice(-overlapSize)
+          : safeText
+        : '';
+    } else {
+      overlapTail = '';
+    }
+    return snippet;
+  }
+
+  return {
+    matchRedactedText,
+    reset(initialInBlock = false) {
+      inPrivateKeyBlock = Boolean(initialInBlock);
+      overlapTail = '';
+      pemTail = '';
+    },
+    isInPrivateKeyBlock() {
+      return inPrivateKeyBlock;
+    },
+    scanString(str, { stopOnMatch = true } = {}) {
+      let found = null;
+      for (let off = 0; off < str.length; off += windowSize) {
+        const piece = str.slice(off, off + windowSize);
+        const hit = scanWindow(piece);
+        if (hit !== null && found === null) {
+          found = hit;
+          if (stopOnMatch) return found;
+        }
+      }
+      return found;
+    },
+    scanBuffer(buf, { stopOnMatch = true } = {}) {
+      if (!buf || buf.length === 0) return null;
+      return this.scanString(buf.toString('utf8'), { stopOnMatch });
+    },
+  };
+}
+
+/**
+ * Streaming search inside a single session transcript returning { matches, truncated }.
+ * Suppresses matches inside redacted secrets and cross-chunk PEM blocks so search cannot act as an oracle.
+ */
+export async function searchTranscriptWithMeta(
+  source,
+  query,
+  { caseSensitive = false, maxMatches = 3, maxSnippetChars = 240 } = {}
+) {
+  const matches = [];
+  if (!source || !source.files || source.files.length === 0 || !query || maxMatches <= 0) {
+    return { matches, truncated: false };
+  }
+
+  const probeLimit = maxMatches + 1;
+  const scanner = createPemChunkSearcher(query, { caseSensitive, maxSnippetChars });
+  let overflowHeader = null;
+  let overflowMatchedLine = -1;
+  let overflowActiveLine = -1;
+
+  const streamRes = await streamBoundedLines(
     source.files,
     (lineInfo) => {
-      overflowTail = '';
-      overflowPemTail = '';
-      inOverflowPrivateKeyBlock = false;
-      if (matches.length >= maxMatches) return false;
-      if (overflowMatchedLine === lineInfo.lineIndex) return matches.length < maxMatches;
+      const wasOverflowLine = overflowActiveLine === lineInfo.lineIndex;
+      overflowActiveLine = -1;
+      overflowHeader = null;
+      scanner.reset(false);
+
+      if (matches.length >= probeLimit) return false;
+      if (lineInfo.oversized || wasOverflowLine || overflowMatchedLine === lineInfo.lineIndex) {
+        return matches.length < probeLimit;
+      }
 
       const step = parseStepLine(lineInfo);
       if (!step || step.malformed) return true;
@@ -1295,7 +1416,7 @@ export async function searchTranscript(
       }
 
       for (const field of candidates) {
-        const snippet = findMatchInText(field);
+        const snippet = scanner.matchRedactedText(field);
         if (snippet !== null) {
           matches.push({
             stepIndex: step.stepIndex,
@@ -1308,50 +1429,331 @@ export async function searchTranscript(
         }
       }
 
-      return matches.length < maxMatches;
+      return matches.length < probeLimit;
     },
     {
       onOverflowChunk: (chunkBuf, currentLineIndex, meta = {}) => {
-        if (matches.length >= maxMatches || overflowMatchedLine === currentLineIndex) return;
+        if (matches.length >= probeLimit || overflowMatchedLine === currentLineIndex) return;
+
         if (meta.isFirstOverflow && meta.prefixBuf) {
+          overflowActiveLine = currentLineIndex;
           const prefixStr = meta.prefixBuf.toString('utf8');
-          inOverflowPrivateKeyBlock = hasUnclosedPrivateKeyBlock(prefixStr);
-          overflowTail = inOverflowPrivateKeyBlock ? '' : prefixStr.slice(-overlapSize);
-          overflowPemTail = inOverflowPrivateKeyBlock ? prefixStr.slice(-80) : '';
-        }
+          overflowHeader = parseLineHeaderMeta(prefixStr, currentLineIndex);
+          scanner.reset(false);
 
-        const rawChunkStr = chunkBuf.toString('utf8');
-        const combined = (inOverflowPrivateKeyBlock ? overflowPemTail : overflowTail) + rawChunkStr;
-        const { safeText, nextInBlock, nextPemTail } = stripStreamingPrivateKeyBlocks(
-          combined,
-          inOverflowPrivateKeyBlock
-        );
-        inOverflowPrivateKeyBlock = nextInBlock;
-        overflowPemTail = nextPemTail;
-
-        if (safeText) {
-          const snippet = findMatchInText(safeText);
-          if (snippet !== null) {
+          // Scan the entire opening prefix continuously in 64 KiB windows so bytes 600..512 KiB are never missed
+          const prefixHit = scanner.scanString(prefixStr, { stopOnMatch: true });
+          if (prefixHit !== null) {
             overflowMatchedLine = currentLineIndex;
             matches.push({
-              stepIndex: currentLineIndex,
-              source: 'UNKNOWN',
-              type: 'OVERSIZED_LINE',
-              createdAt: null,
-              snippet,
+              stepIndex: overflowHeader.stepIndex,
+              source: overflowHeader.source,
+              type: overflowHeader.type,
+              createdAt: overflowHeader.createdAt || null,
+              snippet: prefixHit,
             });
+            return;
           }
-          overflowTail = !nextInBlock
-            ? safeText.length > overlapSize
-              ? safeText.slice(-overlapSize)
-              : safeText
-            : '';
-        } else {
-          overflowTail = '';
+        }
+
+        const hit = scanner.scanBuffer(chunkBuf, { stopOnMatch: true });
+        if (hit !== null) {
+          overflowMatchedLine = currentLineIndex;
+          const hdr = overflowHeader || {
+            stepIndex: currentLineIndex,
+            source: 'UNKNOWN',
+            type: 'OVERSIZED_LINE',
+            createdAt: null,
+          };
+          matches.push({
+            stepIndex: hdr.stepIndex,
+            source: hdr.source,
+            type: hdr.type,
+            createdAt: hdr.createdAt || null,
+            snippet: hit,
+          });
         }
       },
     }
   );
 
+  const hitMatchLimit = matches.length > maxMatches;
+  return {
+    matches: hitMatchLimit ? matches.slice(0, maxMatches) : matches,
+    truncated: hitMatchLimit || Boolean(streamRes.hitByteCap),
+  };
+}
+
+/**
+ * Streaming search inside a single session transcript (array-returning convenience wrapper).
+ */
+export async function searchTranscript(source, query, opts = {}) {
+  const { matches } = await searchTranscriptWithMeta(source, query, opts);
   return matches;
+}
+
+/**
+ * Streaming search inside a plain-text artifact file returning { matches, truncated }.
+ * Uses the same shared PEM-aware chunked scanner across both normal and >256 KiB single lines.
+ */
+export async function searchTextFileWithMeta(
+  filePath,
+  artifactName,
+  query,
+  { caseSensitive = false, maxMatches = 3, maxSnippetChars = 240 } = {}
+) {
+  const matches = [];
+  if (!filePath || !query || maxMatches <= 0) {
+    return { matches, truncated: false };
+  }
+
+  const probeLimit = maxMatches + 1;
+  const scanner = createPemChunkSearcher(query, { caseSensitive, maxSnippetChars });
+  let inMultiLinePem = false;
+  let overflowMatchedLine = -1;
+  let overflowActiveLine = -1;
+
+  const streamRes = await streamBoundedLines(
+    [filePath],
+    ({ lineIndex, text, oversized }) => {
+      if (oversized || overflowActiveLine === lineIndex) {
+        inMultiLinePem = scanner.isInPrivateKeyBlock();
+        overflowActiveLine = -1;
+        scanner.reset(inMultiLinePem);
+        return matches.length < probeLimit;
+      }
+
+      if (matches.length >= probeLimit) return false;
+      if (!text) return true;
+
+      if (PEM_BEGIN_RE.test(text)) {
+        if (!PEM_END_RE.test(text)) {
+          inMultiLinePem = true;
+        }
+        return true;
+      }
+      if (inMultiLinePem) {
+        if (PEM_END_RE.test(text)) {
+          inMultiLinePem = false;
+        }
+        return true;
+      }
+
+      const snippet = scanner.matchRedactedText(text);
+      if (snippet !== null) {
+        matches.push({
+          artifactName,
+          lineNumber: lineIndex + 1,
+          snippet,
+        });
+      }
+      return matches.length < probeLimit;
+    },
+    {
+      maxLineBytes: 256 * 1024,
+      maxTotalBytes: 8 * 1024 * 1024,
+      onOverflowChunk: (chunkBuf, currentLineIndex, meta = {}) => {
+        if (matches.length >= probeLimit) return;
+
+        if (meta.isFirstOverflow && meta.prefixBuf) {
+          overflowActiveLine = currentLineIndex;
+          scanner.reset(inMultiLinePem);
+          const prefixHit = scanner.scanBuffer(meta.prefixBuf, {
+            stopOnMatch: false,
+          });
+          if (prefixHit !== null && overflowMatchedLine !== currentLineIndex) {
+            overflowMatchedLine = currentLineIndex;
+            matches.push({
+              artifactName,
+              lineNumber: currentLineIndex + 1,
+              snippet: prefixHit,
+            });
+          }
+        }
+
+        const hit = scanner.scanBuffer(chunkBuf, { stopOnMatch: false });
+        if (hit !== null && overflowMatchedLine !== currentLineIndex && matches.length < probeLimit) {
+          overflowMatchedLine = currentLineIndex;
+          matches.push({
+            artifactName,
+            lineNumber: currentLineIndex + 1,
+            snippet: hit,
+          });
+        }
+      },
+    }
+  );
+
+  const hitMatchLimit = matches.length > maxMatches;
+  return {
+    matches: hitMatchLimit ? matches.slice(0, maxMatches) : matches,
+    truncated: hitMatchLimit || Boolean(streamRes.hitByteCap),
+  };
+}
+
+/**
+ * Stream a confined text file in O(1) memory with UTF-8 decoding and PEM/secret redaction,
+ * returning a slice [charOffset, charOffset + maxChars) that guarantees pagination never stalls
+ * with returnedChars === 0 && hasMore === true.
+ */
+export function readRedactedTextSlice(
+  realPath,
+  fileSizeBytes,
+  { charOffset = 0, maxChars = 12000, maxScanBytes = 32 * 1024 * 1024 } = {}
+) {
+  const CHUNK_BYTES = 64 * 1024;
+  const LINE_WINDOW_CHARS = 64 * 1024;
+  const REDACT_TAIL_CHARS = 512;
+
+  let fd = null;
+  try {
+    fd = fs.openSync(realPath, 'r');
+
+    // Binary probe on first 8 KiB
+    const probeLen = Math.min(fileSizeBytes, 8192);
+    if (probeLen > 0) {
+      const probe = Buffer.alloc(probeLen);
+      const n = fs.readSync(fd, probe, 0, probeLen, 0);
+      if (looksBinaryBuffer(probe.subarray(0, n), realPath)) {
+        return {
+          isBinary: true,
+          sizeBytes: fileSizeBytes,
+          content: null,
+          hasMore: false,
+          truncated: false,
+          reachedScanLimit: false,
+        };
+      }
+    }
+
+    const decoder = new StringDecoder('utf8');
+    const rawBuf = Buffer.alloc(CHUNK_BYTES);
+    let totalBytesRead = 0;
+    let reachedScanLimit = false;
+
+    let inPrivateKeyBlock = false;
+    let pendingLine = '';
+    let redactedPos = 0;
+    const outParts = [];
+    let collectedChars = 0;
+    let hasMoreText = false;
+
+    function emitRedacted(str) {
+      if (!str) return;
+      const segStart = redactedPos;
+      const segEnd = segStart + str.length;
+      redactedPos = segEnd;
+
+      const wantStart = charOffset;
+      const wantEnd = charOffset + maxChars;
+
+      if (segEnd > wantStart && segStart < wantEnd) {
+        const localStart = Math.max(0, wantStart - segStart);
+        const localEnd = Math.min(str.length, wantEnd - segStart);
+        if (localEnd > localStart) {
+          outParts.push(str.slice(localStart, localEnd));
+          collectedChars += localEnd - localStart;
+        }
+      }
+      if (segEnd > wantEnd) {
+        hasMoreText = true;
+      }
+    }
+
+    function processCompleteLine(lineText, trailingNl) {
+      if (inPrivateKeyBlock) {
+        if (PEM_END_RE.test(lineText)) {
+          inPrivateKeyBlock = false;
+        }
+        return;
+      }
+      if (PEM_BEGIN_RE.test(lineText)) {
+        if (!PEM_END_RE.test(lineText)) {
+          inPrivateKeyBlock = true;
+          emitRedacted(`[REDACTED_PRIVATE_KEY]${trailingNl}`);
+          return;
+        }
+      }
+      emitRedacted(`${redactSecrets(lineText)}${trailingNl}`);
+    }
+
+    function flushLongSingleLineChunk() {
+      if (pendingLine.length <= LINE_WINDOW_CHARS) return;
+      const flushLen = pendingLine.length - REDACT_TAIL_CHARS;
+      const head = pendingLine.slice(0, flushLen);
+      pendingLine = pendingLine.slice(flushLen);
+
+      const { safeText, nextInBlock } = stripStreamingPrivateKeyBlocks(head, inPrivateKeyBlock);
+      const enteredBlock = !inPrivateKeyBlock && nextInBlock;
+      inPrivateKeyBlock = nextInBlock;
+      if (safeText) {
+        emitRedacted(redactSecrets(safeText));
+      }
+      if (enteredBlock) {
+        emitRedacted('[REDACTED_PRIVATE_KEY]');
+      }
+    }
+
+    function feedDecoded(str) {
+      if (!str) return;
+      pendingLine += str;
+      let nlIdx;
+      while ((nlIdx = pendingLine.indexOf('\n')) !== -1) {
+        let line = pendingLine.slice(0, nlIdx);
+        pendingLine = pendingLine.slice(nlIdx + 1);
+        let trailingNl = '\n';
+        if (line.endsWith('\r')) {
+          line = line.slice(0, -1);
+          trailingNl = '\r\n';
+        }
+        processCompleteLine(line, trailingNl);
+        if (hasMoreText) return;
+      }
+      if (!hasMoreText && pendingLine.length > LINE_WINDOW_CHARS) {
+        flushLongSingleLineChunk();
+      }
+    }
+
+    while (!hasMoreText && totalBytesRead < maxScanBytes) {
+      const toRead = Math.min(CHUNK_BYTES, maxScanBytes - totalBytesRead);
+      const n = fs.readSync(fd, rawBuf, 0, toRead, totalBytesRead);
+      if (n <= 0) break;
+      totalBytesRead += n;
+      feedDecoded(decoder.write(rawBuf.subarray(0, n)));
+    }
+
+    if (!hasMoreText) {
+      if (totalBytesRead >= maxScanBytes && totalBytesRead < fileSizeBytes) {
+        reachedScanLimit = true;
+      }
+      const tail = decoder.end();
+      if (tail) feedDecoded(tail);
+      if (!hasMoreText && pendingLine.length > 0) {
+        processCompleteLine(pendingLine, '');
+        pendingLine = '';
+      }
+    }
+
+    const content = outParts.join('');
+    // Invariant: NEVER return hasMore: true when returnedChars === 0 (prevents infinite pagination loops)
+    const hasMore = collectedChars > 0 && hasMoreText;
+    return {
+      isBinary: false,
+      sizeBytes: fileSizeBytes,
+      content,
+      hasMore,
+      truncated: hasMore || reachedScanLimit,
+      reachedScanLimit,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
 }

@@ -11,12 +11,12 @@ import {
   safeReadTextSlice,
   safeResolveDirectFile,
 } from './paths.mjs';
-import { PEM_BEGIN_RE, PEM_END_RE, redactSecrets } from './redact.mjs';
+import { redactSecrets } from './redact.mjs';
 import {
-  buildSnippet,
+  readRedactedTextSlice,
   readTranscriptTurns,
-  searchTranscript,
-  streamBoundedLines,
+  searchTextFileWithMeta,
+  searchTranscriptWithMeta,
   summarizeTranscript,
 } from './transcript.mjs';
 
@@ -714,9 +714,9 @@ async function searchArtifactFile(
   query,
   { caseSensitive = false, maxMatches = 3, maxSnippetChars = 240 } = {}
 ) {
-  if (artifact.isBinary) return [];
+  if (artifact.isBinary) return { matches: [], truncated: false };
   const resolved = safeResolveDirectFile(geminiRealRoot, sessionRealDir, artifact.realPath);
-  if (!resolved) return [];
+  if (!resolved) return { matches: [], truncated: false };
 
   // Probe first 8 KiB raw bytes for binary content before streaming lines
   const probe = safeReadTextSlice(geminiRealRoot, sessionRealDir, resolved.realPath, {
@@ -725,51 +725,14 @@ async function searchArtifactFile(
     maxScanBytes: 8192,
   });
   if (!probe || probe.isBinary) {
-    return [];
+    return { matches: [], truncated: false };
   }
 
-  const needle = caseSensitive ? query : query.toLowerCase();
-  const matches = [];
-  let inPrivateKeyBlock = false;
-
-  await streamBoundedLines(
-    [resolved.realPath],
-    ({ lineIndex, text }) => {
-      if (matches.length >= maxMatches) return false;
-      if (!text) return true;
-
-      if (PEM_BEGIN_RE.test(text)) {
-        if (!PEM_END_RE.test(text)) {
-          inPrivateKeyBlock = true;
-        }
-        return true;
-      }
-      if (inPrivateKeyBlock) {
-        if (PEM_END_RE.test(text)) {
-          inPrivateKeyBlock = false;
-        }
-        return true;
-      }
-
-      const rawHay = caseSensitive ? text : text.toLowerCase();
-      if (rawHay.indexOf(needle) === -1) return true;
-
-      const redacted = redactSecrets(text);
-      const cleanHay = caseSensitive ? redacted : redacted.toLowerCase();
-      const idx = cleanHay.indexOf(needle);
-      if (idx === -1) return true;
-
-      matches.push({
-        artifactName: artifact.name,
-        lineNumber: lineIndex + 1,
-        snippet: buildSnippet(redacted, idx, query.length, maxSnippetChars),
-      });
-      return matches.length < maxMatches;
-    },
-    { maxLineBytes: 256 * 1024, maxTotalBytes: 8 * 1024 * 1024 }
-  );
-
-  return matches;
+  return searchTextFileWithMeta(resolved.realPath, artifact.name, query, {
+    caseSensitive,
+    maxMatches,
+    maxSnippetChars,
+  });
 }
 
 /**
@@ -830,12 +793,13 @@ async function handleSearchSessions(rawArgs, env) {
     const sessionAllowance = Math.min(maxMatchesPerSession, remainingTotal);
 
     if ((scope === 'all' || scope === 'transcripts') && sess.sources.fullSource && sessionAllowance > 0) {
-      const tMatches = await searchTranscript(sess.sources.fullSource, query, {
+      const tRes = await searchTranscriptWithMeta(sess.sources.fullSource, query, {
         caseSensitive,
         maxMatches: sessionAllowance,
         maxSnippetChars,
       });
-      for (const hit of tMatches) {
+      if (tRes.truncated) truncated = true;
+      for (const hit of tRes.matches) {
         matches.push({
           conversationId: sess.conversationId,
           surface: sess.surface,
@@ -860,13 +824,17 @@ async function handleSearchSessions(rawArgs, env) {
       });
       for (const art of artifacts) {
         const left = Math.min(maxMatchesPerSession - sessionHits, limit - matches.length);
-        if (left <= 0) break;
-        const aMatches = await searchArtifactFile(state.geminiRealRoot, sess.sessionRealDir, art, query, {
+        if (left <= 0) {
+          truncated = true;
+          break;
+        }
+        const aRes = await searchArtifactFile(state.geminiRealRoot, sess.sessionRealDir, art, query, {
           caseSensitive,
           maxMatches: left,
           maxSnippetChars,
         });
-        for (const hit of aMatches) {
+        if (aRes.truncated) truncated = true;
+        for (const hit of aRes.matches) {
           matches.push({
             conversationId: sess.conversationId,
             surface: sess.surface,
@@ -1048,12 +1016,11 @@ async function handleReadSession(rawArgs, env) {
     throw new ToolInputError(`Artifact not found or blocked by security confinement: ${artifactName}`);
   }
 
-  // Read from start through offset + maxChars + redaction padding so PEM blocks spanning offset are redacted cleanly
-  const redactionPad = 16384;
-  const sliceRes = safeReadTextSlice(geminiRealRoot, session.sessionRealDir, resolved.realPath, {
-    charOffset: 0,
-    maxChars: offset + maxChars + redactionPad,
-    maxScanBytes: Math.min(4 * 1024 * 1024, Math.max(256 * 1024, (offset + maxChars + redactionPad) * 4)),
+  // Stream artifact incrementally in bounded chunks so multi-byte UTF-8 offsets up to 4M chars
+  // advance reliably in O(1) memory while redacting secrets and multi-line PEM blocks cleanly
+  const sliceRes = readRedactedTextSlice(resolved.realPath, resolved.stat.size, {
+    charOffset: offset,
+    maxChars,
   });
 
   if (!sliceRes) {
@@ -1085,11 +1052,8 @@ async function handleReadSession(rawArgs, env) {
     };
   }
 
-  const redactedFull = redactSecrets(sliceRes.text);
-  const content = redactedFull.slice(offset, offset + maxChars);
-  const hasMore = offset + content.length < redactedFull.length || sliceRes.hasMore;
-
-  return {
+  const content = sliceRes.content;
+  const response = {
     _meta: UNTRUSTED_DATA_META,
     mode,
     session: header,
@@ -1101,10 +1065,14 @@ async function handleReadSession(rawArgs, env) {
     isBinary: false,
     offset,
     returnedChars: content.length,
-    hasMore,
-    truncated: hasMore,
+    hasMore: sliceRes.hasMore,
+    truncated: sliceRes.truncated,
     content,
   };
+  if (sliceRes.reachedScanLimit && !sliceRes.hasMore) {
+    response.note = 'Reached maximum readable artifact scan limit.';
+  }
+  return response;
 }
 
 const TOOL_HANDLERS = Object.freeze({
