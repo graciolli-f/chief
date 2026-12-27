@@ -117,7 +117,7 @@ Return a token-budgeted digest for a single project or the top `N` most recently
 | `maxProjects` | integer (`1`–`50`) | `10` | Maximum projects to include when `project` is omitted. |
 | `maxSessionsPerProject` | integer (`1`–`20`) | `5` | Maximum recent sessions to summarize per project. |
 | `maxArtifactsPerSession` | integer (`0`–`20`) | `5` | Maximum artifacts to list per session. |
-| `maxChars` | integer (`500`–`50000`) | `12000` | Total character budget for the returned digest. |
+| `maxChars` | integer (`500`–`50000`) | `12000` | Character budget for the returned `projects` payload (excluding the fixed `_meta` envelope). |
 
 ### 4. `search_sessions`
 
@@ -148,7 +148,7 @@ Read one local session by `conversationId` using token-budgeted modes so large t
 | `artifactName` | string (max `255`) | — | Direct artifact filename (required when `mode` is `"artifact_content"`). |
 | `offset` | integer (`>= 0`) | `0` | Step offset (`turns`), item offset (`artifacts`), or character offset (`artifact_content`). |
 | `limit` | integer (`1`–`200`) | `20` | Maximum turns (`turns`) or artifacts (`artifacts`) to return. |
-| `maxChars` | integer (`200`–`50000`) | `12000` | Total character budget for returned content. |
+| `maxChars` | integer (`200`–`50000`) | `12000` | Character budget for returned content payload (excluding fixed `_meta` and session headers). |
 | `includeThinking` | boolean | `false` | Include bounded model reasoning in `turns` mode. |
 | `includeToolResults` | boolean | `true` | Include bounded tool result steps in `turns` mode. |
 | `includeSystem` | boolean | `false` | Include system and implicit bookkeeping steps in `turns` mode. |

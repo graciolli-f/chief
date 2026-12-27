@@ -4,7 +4,7 @@
 
 ## Architecture and Security Guarantees
 
-- **Read-only local execution**: The MCP server performs read-only filesystem operations (`open`, `read`, `stat`, `readdir`, `realpath`) and read-only SQLite queries (`DatabaseSync` with `{ readOnly: true }` when available on Node `>= 22.5`). It never writes, appends, renames, creates, or deletes files or directories.
+- **Read-only local execution**: The MCP server performs read-only filesystem operations (`open`, `read`, `stat`, `readdir`, `realpath`) and read-only SQLite queries (`DatabaseSync` with `?immutable=1` when no WAL sidecar is active, or `{ readOnly: true }` when Antigravity already holds `-wal`/`-shm` open, never creating new sidecar files on disk). It never writes, appends, renames, creates, or deletes files or directories.
 - **No subprocess execution**: The codebase never imports or invokes `child_process`, shell commands, or external binaries.
 - **No network access**: The codebase never imports or invokes `http`, `https`, `net`, `dgram`, `tls`, `dns`, or `fetch`. All data stays on the local machine.
 - **No dynamic code evaluation**: The codebase never uses `eval` or `new Function`.
