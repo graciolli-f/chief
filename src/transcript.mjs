@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { jsonLength, trimStringToJsonBudget } from './budget.mjs';
 import { looksBinaryBuffer, normalizeWorkspacePath, safeReaddir, safeResolvePath } from './paths.mjs';
 import {
   PEM_BEGIN_RE,
@@ -858,8 +859,10 @@ export async function summarizeTranscript(source, { maxChars = 6000 } = {}) {
   }
 
   const toolCounts = new Map();
-  const promptCap = Math.min(1200, Math.max(60, Math.floor(maxChars * 0.25)));
-  const responseCap = Math.min(1500, Math.max(60, Math.floor(maxChars * 0.3)));
+  const promptCap = Math.min(1200, Math.floor(maxChars * 0.25));
+  const responseCap = Math.min(1500, Math.floor(maxChars * 0.3));
+  const errTotalBudget = Math.min(1500, Math.floor(maxChars * 0.3));
+  const rawRecentErrors = [];
   let bestUserOrder = null;
   let bestUserRaw = '';
   let bestAssistantOrder = null;
@@ -935,10 +938,9 @@ export async function summarizeTranscript(source, { maxChars = 6000 } = {}) {
       summary.errorCount++;
       const errText = redactSecrets(step.error || step.content || 'Error step').trim();
       if (errText) {
-        const errCap = Math.min(300, Math.max(60, Math.floor(maxChars * 0.2)));
-        summary.recentErrors.push(truncateText(errText, errCap).text);
-        if (summary.recentErrors.length > 5) {
-          summary.recentErrors.shift();
+        rawRecentErrors.push(errText.length > 1024 ? errText.slice(0, 1024) : errText);
+        if (rawRecentErrors.length > 5) {
+          rawRecentErrors.shift();
         }
       }
     }
@@ -946,13 +948,28 @@ export async function summarizeTranscript(source, { maxChars = 6000 } = {}) {
     return true;
   });
 
-  if (bestUserRaw) {
+  if (bestUserRaw && promptCap > 0) {
     const cleanUser = redactSecrets(bestUserRaw).trim();
     if (cleanUser) summary.firstUserPrompt = truncateText(cleanUser, promptCap).text;
   }
-  if (bestAssistantRaw) {
+  if (bestAssistantRaw && responseCap > 0) {
     const cleanAssistant = redactSecrets(bestAssistantRaw).trim();
     if (cleanAssistant) summary.lastAssistantMessage = truncateText(cleanAssistant, responseCap).text;
+  }
+
+  // Share errTotalBudget across all recentErrors so error text stays strictly within maxChars
+  if (rawRecentErrors.length > 0 && errTotalBudget >= 8) {
+    let errUsed = 0;
+    const perErrCap = Math.min(300, Math.max(8, Math.floor(errTotalBudget / rawRecentErrors.length)));
+    for (const rawErr of rawRecentErrors) {
+      const remaining = errTotalBudget - errUsed;
+      if (remaining < 8) break;
+      const cap = Math.min(perErrCap, remaining);
+      const clipped = truncateText(rawErr, cap).text;
+      if (!clipped) break;
+      summary.recentErrors.push(clipped);
+      errUsed += clipped.length;
+    }
   }
 
   const maxToolsToInclude = Math.min(15, Math.max(2, Math.floor(maxChars / 150)));
@@ -1064,9 +1081,9 @@ export async function readTranscriptTurns(
     return true;
   });
 
-  // Format turns strictly within maxChars budget
+  // Format turns strictly within maxChars serialized JSON budget (including JSON escaping and delimiters)
   const turns = [];
-  let usedChars = 0;
+  let usedChars = 2; // outer "[]"
   let truncatedByBudget = false;
   const perTurnCap = Math.min(
     maxChars,
@@ -1077,8 +1094,9 @@ export async function readTranscriptTurns(
     const step = collected.get(meta.lineIndex);
     if (!step) continue;
 
-    const remainingBudget = maxChars - usedChars;
-    if (remainingBudget <= 80 && turns.length > 0) {
+    const commaCost = turns.length > 0 ? 1 : 0;
+    const turnBudget = maxChars - usedChars - commaCost;
+    if (turnBudget <= 80 && turns.length > 0) {
       truncatedByBudget = true;
       break;
     }
@@ -1098,36 +1116,45 @@ export async function readTranscriptTurns(
       turnObj.oversized = true;
     }
 
-    let turnUsed = JSON.stringify(turnObj).length;
-    const availForContent = Math.max(0, maxChars - usedChars - turnUsed);
+    const turnCap = Math.min(turnBudget, perTurnCap);
+    const remainingForFields = () => Math.max(0, turnBudget - jsonLength(turnObj));
+
     if (step.content) {
-      const contentBudget = Math.min(perTurnCap, Math.max(40, availForContent));
       const redactedContent = redactSecrets(step.content);
-      const contentRes = truncateText(redactedContent, contentBudget);
-      if (contentRes.text) {
-        turnObj.content = contentRes.text;
-        turnUsed += contentRes.text.length + 14;
-      }
-      if (contentRes.truncated) {
+      const maxFieldJson = Math.min(turnCap, remainingForFields());
+      // Full fit check: ,"content":<json>
+      if (jsonLength(redactedContent) + 11 <= maxFieldJson) {
+        turnObj.content = redactedContent;
+      } else {
+        // Truncated fit check: ,"content":<json>,"contentTruncated":true (11 + 24 = 35 overhead)
+        const availForStr = maxFieldJson - 35;
+        if (availForStr >= 6) {
+          const contentRes = trimStringToJsonBudget(redactedContent, availForStr);
+          if (contentRes.text) {
+            turnObj.content = contentRes.text;
+          }
+        }
         turnObj.contentTruncated = true;
         truncatedByBudget = true;
       }
     }
 
     if (includeThinking && step.thinking) {
-      const thinkBudget = Math.min(1000, Math.max(0, maxChars - usedChars - turnUsed));
-      if (thinkBudget >= 40) {
+      const availForThink = Math.min(1000, remainingForFields() - 12); // ,"thinking":
+      if (availForThink >= 20) {
         const redactedThinking = redactSecrets(step.thinking);
-        const thinkRes = truncateText(redactedThinking, thinkBudget);
-        turnObj.thinking = thinkRes.text;
-        turnUsed += thinkRes.text.length + 15;
+        const thinkRes = trimStringToJsonBudget(redactedThinking, availForThink);
+        if (thinkRes.text) {
+          turnObj.thinking = thinkRes.text;
+        }
+        if (thinkRes.truncated) truncatedByBudget = true;
       } else {
         truncatedByBudget = true;
       }
     }
 
     if (step.toolCalls.length > 0) {
-      const toolBudget = Math.max(0, maxChars - usedChars - turnUsed);
+      const toolBudget = remainingForFields() - 14; // ,"toolCalls":
       if (toolBudget >= 28) {
         const argCap = Math.min(
           400,
@@ -1137,11 +1164,10 @@ export async function readTranscriptTurns(
           maxCalls: 50,
           maxTotalChars: toolBudget,
         });
-        if (normalizedCalls.length > 0) {
+        if (normalizedCalls.length > 0 && jsonLength(normalizedCalls) + 14 <= remainingForFields()) {
           turnObj.toolCalls = normalizedCalls;
-          turnUsed += JSON.stringify(normalizedCalls).length + 14;
         }
-        if (normalizedCalls.length < step.toolCalls.length) {
+        if (!turnObj.toolCalls || turnObj.toolCalls.length < step.toolCalls.length) {
           turnObj.toolCallsTruncated = true;
           turnObj.totalToolCalls = step.toolCalls.length;
           truncatedByBudget = true;
@@ -1154,21 +1180,27 @@ export async function readTranscriptTurns(
     }
 
     if (step.error) {
-      const errBudget = Math.min(800, Math.max(40, maxChars - usedChars - turnUsed));
-      const redactedErr = redactSecrets(step.error);
-      const errRes = truncateText(redactedErr, errBudget);
-      turnObj.error = errRes.text;
-      turnUsed += errRes.text.length + 12;
+      const availForErr = Math.min(800, remainingForFields() - 9); // ,"error":
+      if (availForErr >= 12) {
+        const redactedErr = redactSecrets(step.error);
+        const errRes = trimStringToJsonBudget(redactedErr, availForErr);
+        if (errRes.text) {
+          turnObj.error = errRes.text;
+        }
+        if (errRes.truncated) truncatedByBudget = true;
+      } else {
+        truncatedByBudget = true;
+      }
     }
 
-    const finalTurnLen = JSON.stringify(turnObj).length;
-    if (turns.length > 0 && usedChars + finalTurnLen > maxChars) {
+    const finalTurnLen = jsonLength(turnObj);
+    if (turns.length > 0 && usedChars + commaCost + finalTurnLen > maxChars) {
       truncatedByBudget = true;
       break;
     }
 
     turns.push(turnObj);
-    usedChars += finalTurnLen;
+    usedChars += commaCost + finalTurnLen;
     if (usedChars >= maxChars) {
       if (turns.length < targetSlice.length) {
         truncatedByBudget = true;

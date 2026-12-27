@@ -453,8 +453,11 @@ describe('local real-data regressions (Categories A-D)', () => {
         { project: 'p1', maxSessionsPerProject: 6, maxArtifactsPerSession: 4, maxChars: 3000 },
         { env }
       );
-      const compactLen = JSON.stringify(ov).length;
-      assert.ok(compactLen <= 3000, `Expected compact overview <= 3000 chars, got ${compactLen}`);
+      const projectsPayloadLen = JSON.stringify(ov.projects).length;
+      assert.ok(
+        projectsPayloadLen <= 3000,
+        `Expected projects payload <= 3000 chars, got ${projectsPayloadLen}`
+      );
       assert.equal(ov.truncated, true);
     });
   });

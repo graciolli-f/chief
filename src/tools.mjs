@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { jsonLength, trimStringToJsonBudget } from './budget.mjs';
 import {
   discoverWorkspaceState,
   findSessionById,
@@ -170,7 +171,8 @@ export const TOOL_DEFINITIONS = Object.freeze([
           minimum: 500,
           maximum: 50000,
           default: 12000,
-          description: 'Total character budget for the returned digest (500-50000, default: 12000).',
+          description:
+            'Character budget for the returned projects payload, excluding the fixed _meta envelope (500-50000, default: 12000).',
         },
       },
     },
@@ -297,7 +299,8 @@ export const TOOL_DEFINITIONS = Object.freeze([
           minimum: 200,
           maximum: 50000,
           default: 12000,
-          description: 'Total character budget for returned content (200-50000, default: 12000).',
+          description:
+            'Character budget for the returned content payload, excluding the fixed _meta and session headers (200-50000, default: 12000).',
         },
         includeThinking: {
           type: 'boolean',
@@ -563,24 +566,15 @@ async function handleGetProjectOverview(rawArgs, env) {
 
   // Adaptive snippet sizing so scanning 20-50 projects or small maxChars budgets stays compact
   const compactMode = targetProjects.length > 8 || maxChars < 2000;
-  const promptCap = Math.min(compactMode ? 160 : 320, Math.max(40, Math.floor(maxChars / 8)));
-  const responseCap = Math.min(compactMode ? 180 : 360, Math.max(40, Math.floor(maxChars / 8)));
-  const artifactSummaryCap = Math.min(compactMode ? 100 : 200, Math.max(40, Math.floor(maxChars / 10)));
+  const promptCap = Math.min(compactMode ? 160 : 320, Math.max(24, Math.floor(maxChars / 8)));
+  const responseCap = Math.min(compactMode ? 180 : 360, Math.max(24, Math.floor(maxChars / 8)));
+  const artifactSummaryCap = Math.min(compactMode ? 100 : 200, Math.max(24, Math.floor(maxChars / 10)));
 
   const scopeNote = 'Confined strictly to local ~/.gemini project configs, transcripts, and session artifacts.';
-  const envelopeBaseLen = JSON.stringify({
-    _meta: UNTRUSTED_DATA_META,
-    geminiHomeExists: true,
-    scopeNote,
-    totalMatchedProjects,
-    returnedProjects: totalMatchedProjects,
-    truncated: true,
-    maxChars,
-    projects: [],
-  }).length;
 
+  // Option A contract: maxChars budgets the serialized `projects` payload (consistent with read_session)
   const projectDigests = [];
-  let usedChars = envelopeBaseLen;
+  let usedChars = 2; // outer "[]"
   let truncated = totalMatchedProjects > targetProjects.length;
 
   for (const proj of targetProjects) {
@@ -594,7 +588,7 @@ async function handleGetProjectOverview(rawArgs, env) {
       lastActiveAt: proj.lastActiveAt,
       recentSessions: [],
     };
-    const projHeaderLen = JSON.stringify(baseProjObj).length + (projectDigests.length > 0 ? 1 : 0);
+    const projHeaderLen = jsonLength(baseProjObj) + (projectDigests.length > 0 ? 1 : 0);
     if (usedChars + projHeaderLen > maxChars && projectDigests.length > 0) {
       truncated = true;
       break;
@@ -617,6 +611,12 @@ async function handleGetProjectOverview(rawArgs, env) {
       const firstPrompt = transcriptSummary?.firstUserPrompt || '';
       const lastResponse = transcriptSummary?.lastAssistantMessage || '';
 
+      const promptRes = trimStringToJsonBudget(firstPrompt, promptCap + 2);
+      const responseRes = trimStringToJsonBudget(lastResponse, responseCap + 2);
+      if (promptRes.truncated || responseRes.truncated) {
+        truncated = true;
+      }
+
       const sessionDigest = {
         conversationId: sess.conversationId,
         title: sess.title,
@@ -624,37 +624,46 @@ async function handleGetProjectOverview(rawArgs, env) {
         updatedAt: sess.updatedAt,
         artifactCount: sess.artifactCount,
         stepCount: transcriptSummary?.stepCount ?? 0,
-        firstPromptSnippet:
-          firstPrompt.length > promptCap ? `${firstPrompt.slice(0, promptCap - 3)}...` : firstPrompt,
-        lastResponseSnippet:
-          lastResponse.length > responseCap
-            ? `${lastResponse.slice(0, responseCap - 3)}...`
-            : lastResponse,
+        firstPromptSnippet: promptRes.text,
+        lastResponseSnippet: responseRes.text,
         artifacts: [],
       };
 
-      const sessBaseLen = JSON.stringify(sessionDigest).length + (recentSessions.length > 0 ? 1 : 0);
-      if (usedChars + sessBaseLen > maxChars && (projectDigests.length > 0 || recentSessions.length > 0)) {
+      const sessComma = recentSessions.length > 0 ? 1 : 0;
+      let sessBaseLen = jsonLength(sessionDigest) + sessComma;
+      if (usedChars + sessBaseLen > maxChars) {
+        if (projectDigests.length > 0 || recentSessions.length > 0) {
+          truncated = true;
+          break;
+        }
+        // First project's first session: trim snippets down so payload stays within maxChars when possible
+        sessionDigest.firstPromptSnippet = '';
+        sessionDigest.lastResponseSnippet = '';
+        const bareLen = jsonLength(sessionDigest) + sessComma;
+        const slack = Math.max(0, maxChars - usedChars - bareLen);
+        if (slack >= 12 && firstPrompt) {
+          const half = Math.floor(slack / 2);
+          sessionDigest.firstPromptSnippet = trimStringToJsonBudget(firstPrompt, Math.max(6, half + 2)).text;
+        }
+        sessBaseLen = jsonLength(sessionDigest) + sessComma;
         truncated = true;
-        break;
       }
       usedChars += sessBaseLen;
 
-      if (maxArtifactsPerSession > 0) {
+      if (maxArtifactsPerSession > 0 && usedChars < maxChars) {
         const arts = listSessionArtifacts(state.geminiRealRoot, sess.sessionRealDir, {
           includeMetadata: true,
         }).slice(0, maxArtifactsPerSession);
 
         for (const art of arts) {
-          const cappedSummary = art.summary
-            ? art.summary.length > artifactSummaryCap
-              ? `${art.summary.slice(0, artifactSummaryCap - 3)}...`
-              : art.summary
-            : null;
+          const summaryRes = art.summary
+            ? trimStringToJsonBudget(art.summary, artifactSummaryCap + 2)
+            : { text: null, truncated: false };
+          if (summaryRes.truncated) truncated = true;
           const item = {
             name: art.name,
             artifactType: art.artifactType,
-            summary: cappedSummary,
+            summary: summaryRes.text,
           };
 
           // Include a short opening text snippet if no metadata summary exists and budget allows
@@ -667,15 +676,14 @@ async function handleGetProjectOverview(rawArgs, env) {
             if (slice && !slice.isBinary && slice.text) {
               const clean = redactSecrets(slice.text).replace(/\s+/g, ' ').trim();
               if (clean) {
-                item.snippet =
-                  clean.length > artifactSummaryCap
-                    ? `${clean.slice(0, artifactSummaryCap - 3)}...`
-                    : clean;
+                const snipRes = trimStringToJsonBudget(clean, artifactSummaryCap + 2);
+                item.snippet = snipRes.text;
+                if (snipRes.truncated) truncated = true;
               }
             }
           }
 
-          const itemLen = JSON.stringify(item).length + (sessionDigest.artifacts.length > 0 ? 1 : 0);
+          const itemLen = jsonLength(item) + (sessionDigest.artifacts.length > 0 ? 1 : 0);
           if (usedChars + itemLen > maxChars) {
             truncated = true;
             break;
@@ -683,6 +691,8 @@ async function handleGetProjectOverview(rawArgs, env) {
           sessionDigest.artifacts.push(item);
           usedChars += itemLen;
         }
+      } else if (maxArtifactsPerSession > 0 && sess.artifactCount > 0) {
+        truncated = true;
       }
 
       recentSessions.push(sessionDigest);
@@ -690,6 +700,10 @@ async function handleGetProjectOverview(rawArgs, env) {
 
     baseProjObj.recentSessions = recentSessions;
     projectDigests.push(baseProjObj);
+  }
+
+  if (jsonLength(projectDigests) > maxChars) {
+    truncated = true;
   }
 
   return {
@@ -981,15 +995,47 @@ async function handleReadSession(rawArgs, env) {
     const allArtifacts = listSessionArtifacts(geminiRealRoot, session.sessionRealDir, {
       includeMetadata: true,
     });
-    const sliced = allArtifacts.slice(offset, offset + limit).map((a) => ({
-      name: a.name,
-      sizeBytes: a.sizeBytes,
-      updatedAt: a.updatedAt,
-      artifactType: a.artifactType,
-      summary: a.summary,
-      userFacing: a.userFacing,
-      isBinary: a.isBinary,
-    }));
+    const candidates = allArtifacts.slice(offset, offset + limit);
+    const sliced = [];
+    let usedChars = 2; // outer "[]"
+    let truncatedByBudget = false;
+
+    for (const a of candidates) {
+      const comma = sliced.length > 0 ? 1 : 0;
+      const item = {
+        name: a.name,
+        sizeBytes: a.sizeBytes,
+        updatedAt: a.updatedAt,
+        artifactType: a.artifactType,
+        summary: a.summary,
+        userFacing: a.userFacing,
+        isBinary: a.isBinary,
+      };
+      let itemLen = jsonLength(item);
+      if (usedChars + comma + itemLen > maxChars) {
+        if (item.summary) {
+          const itemNoSummary = { ...item, summary: null };
+          const bareLen = jsonLength(itemNoSummary);
+          const availForSummary = maxChars - usedChars - comma - bareLen + 4; // replacing null (4 chars)
+          if (availForSummary >= 6) {
+            const trimmed = trimStringToJsonBudget(item.summary, availForSummary);
+            item.summary = trimmed.text || null;
+            if (trimmed.truncated) truncatedByBudget = true;
+            itemLen = jsonLength(item);
+          } else if (sliced.length === 0) {
+            item.summary = null;
+            truncatedByBudget = true;
+            itemLen = bareLen;
+          }
+        }
+        if (sliced.length > 0 && usedChars + comma + itemLen > maxChars) {
+          truncatedByBudget = true;
+          break;
+        }
+      }
+      sliced.push(item);
+      usedChars += comma + itemLen;
+    }
 
     return {
       _meta: UNTRUSTED_DATA_META,
@@ -1000,6 +1046,7 @@ async function handleReadSession(rawArgs, env) {
       limit,
       returnedCount: sliced.length,
       hasMore: offset + sliced.length < allArtifacts.length,
+      truncatedByBudget,
       artifacts: sliced,
     };
   }
