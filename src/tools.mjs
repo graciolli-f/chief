@@ -623,7 +623,7 @@ async function handleGetProjectOverview(rawArgs, env) {
         surface: sess.surface,
         updatedAt: sess.updatedAt,
         artifactCount: sess.artifactCount,
-        stepCount: transcriptSummary?.stepCount ?? 0,
+        stepCount: transcriptSummary?.stepCount ?? sess.numSteps ?? 0,
         firstPromptSnippet: promptRes.text,
         lastResponseSnippet: responseRes.text,
         artifacts: [],

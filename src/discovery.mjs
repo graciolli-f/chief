@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   SURFACES,
   hasBinaryExtension,
@@ -85,6 +86,59 @@ function parseWorkspaceUrisColumn(raw) {
 }
 
 /**
+ * Freshness-first declarative reducer for merging two session metadata records
+ * (e.g. SQLite summary DB + legacy JSON cache). The newer record wins conflicting fields;
+ * the older record fills missing fields and contributes unioned workspace paths.
+ */
+function mergeSessionMeta(existing, incoming) {
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+
+  const existingMs = existing.updatedAt ? Date.parse(existing.updatedAt) : -1;
+  const incomingMs = incoming.updatedAt ? Date.parse(incoming.updatedAt) : -1;
+  const safeExistingMs = Number.isNaN(existingMs) ? -1 : existingMs;
+  const safeIncomingMs = Number.isNaN(incomingMs) ? -1 : incomingMs;
+
+  const [primary, secondary] = safeIncomingMs > safeExistingMs ? [incoming, existing] : [existing, incoming];
+
+  return {
+    title: primary.title || secondary.title || '',
+    preview: primary.preview || secondary.preview || '',
+    projectId: primary.projectId || secondary.projectId || '',
+    workspacePaths: dedupeWorkspaces([
+      ...(primary.workspacePaths || []),
+      ...(secondary.workspacePaths || []),
+    ]),
+    updatedAt: pickLatestIso(existing.updatedAt, incoming.updatedAt),
+    numSteps: primary.numSteps ?? secondary.numSteps ?? null,
+    isInternal: Boolean(existing.isInternal || incoming.isInternal),
+    agentName: primary.agentName || secondary.agentName || '',
+    parentConversationId: primary.parentConversationId || secondary.parentConversationId || '',
+    nestingDepth: Math.max(existing.nestingDepth || 0, incoming.nestingDepth || 0),
+  };
+}
+
+/**
+ * Open a confined SQLite database strictly without creating -wal/-shm sidecar files:
+ * - Closed WAL DB (no -wal file, or 0-byte -wal with no -shm): open via ?immutable=1 (zero writes).
+ * - Actively open live WAL DB (both -wal and -shm already exist): open { readOnly: true } to see fresh commits.
+ * - Unclean non-empty -wal without -shm: skip rather than creating a new -shm file on disk.
+ */
+function openSqliteReadOnlyNoWrite(sqlite, geminiRealRoot, surfaceRealDir, dbRealPath) {
+  const walResolved = safeResolveDirectFile(geminiRealRoot, surfaceRealDir, `${dbRealPath}-wal`);
+  const shmResolved = safeResolveDirectFile(geminiRealRoot, surfaceRealDir, `${dbRealPath}-shm`);
+
+  if (!walResolved || (walResolved.stat.size === 0 && !shmResolved)) {
+    const uri = `${pathToFileURL(dbRealPath).href}?immutable=1`;
+    return new sqlite.DatabaseSync(uri, { readOnly: true });
+  }
+  if (shmResolved) {
+    return new sqlite.DatabaseSync(dbRealPath, { readOnly: true, timeout: 1000 });
+  }
+  return null;
+}
+
+/**
  * Read authoritative session metadata from <surface>/conversation_summaries.db (read-only).
  * Degrades cleanly if the DB does not exist, is locked/corrupt, or node:sqlite is unavailable.
  */
@@ -98,7 +152,8 @@ async function loadSqliteSummaries(geminiRealRoot, surfaceRealDir, convMeta, env
 
   let db = null;
   try {
-    db = new sqlite.DatabaseSync(resolved.realPath, { readOnly: true, timeout: 1000 });
+    db = openSqliteReadOnlyNoWrite(sqlite, geminiRealRoot, surfaceRealDir, resolved.realPath);
+    if (!db) return;
     const tableInfo = db.prepare('PRAGMA table_info(conversation_summaries)').all();
     if (!Array.isArray(tableInfo) || tableInfo.length === 0) return;
 
@@ -124,46 +179,24 @@ async function loadSqliteSummaries(geminiRealRoot, surfaceRealDir, convMeta, env
       const cid = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : '';
       if (!isValidSegmentId(cid)) continue;
 
-      const title = typeof row.title === 'string' ? row.title.trim() : '';
-      const preview = typeof row.preview === 'string' ? row.preview.trim() : '';
-      const projectId = typeof row.project_id === 'string' ? row.project_id.trim() : '';
-      const workspacePaths = parseWorkspaceUrisColumn(row.workspace_uris);
-      const updatedAt = toIsoTimestamp(row.last_modified_time);
-      const numSteps = typeof row.step_count === 'number' && Number.isFinite(row.step_count) ? row.step_count : null;
-      const agentName = typeof row.agent_name === 'string' ? row.agent_name.trim() : '';
-      const parentConversationId =
-        typeof row.parent_conversation_id === 'string' ? row.parent_conversation_id.trim() : '';
-      const nestingDepth =
-        typeof row.nesting_depth === 'number' && Number.isFinite(row.nesting_depth) ? row.nesting_depth : 0;
-
-      const existing = convMeta.get(cid);
-      if (existing) {
-        convMeta.set(cid, {
-          title: existing.title || title,
-          preview: existing.preview || preview,
-          projectId: existing.projectId || projectId,
-          workspacePaths: dedupeWorkspaces([...existing.workspacePaths, ...workspacePaths]),
-          updatedAt: pickLatestIso(existing.updatedAt, updatedAt),
-          numSteps: existing.numSteps ?? numSteps,
-          isInternal: existing.isInternal,
-          agentName: existing.agentName || agentName,
-          parentConversationId: existing.parentConversationId || parentConversationId,
-          nestingDepth: existing.nestingDepth || nestingDepth,
-        });
-      } else {
-        convMeta.set(cid, {
-          title,
-          preview,
-          projectId,
-          workspacePaths,
-          updatedAt,
-          numSteps,
-          isInternal: false,
-          agentName,
-          parentConversationId,
-          nestingDepth,
-        });
-      }
+      const sqliteEntry = {
+        title: typeof row.title === 'string' ? row.title.trim() : '',
+        preview: typeof row.preview === 'string' ? row.preview.trim() : '',
+        projectId: typeof row.project_id === 'string' ? row.project_id.trim() : '',
+        workspacePaths: parseWorkspaceUrisColumn(row.workspace_uris),
+        updatedAt: toIsoTimestamp(row.last_modified_time),
+        numSteps:
+          typeof row.step_count === 'number' && Number.isFinite(row.step_count) ? row.step_count : null,
+        isInternal: false,
+        agentName: typeof row.agent_name === 'string' ? row.agent_name.trim() : '',
+        parentConversationId:
+          typeof row.parent_conversation_id === 'string' ? row.parent_conversation_id.trim() : '',
+        nestingDepth:
+          typeof row.nesting_depth === 'number' && Number.isFinite(row.nesting_depth)
+            ? row.nesting_depth
+            : 0,
+      };
+      convMeta.set(cid, mergeSessionMeta(convMeta.get(cid), sqliteEntry));
     }
   } catch {
     // Degrade safely on unreadable, locked, or malformed SQLite files
@@ -326,13 +359,7 @@ function loadConfigProjects(geminiRealRoot) {
         : id;
 
     const uriSet = new Set();
-    collectFolderUris(parsed.projectResources, uriSet);
-    collectFolderUris(parsed.environments, uriSet);
-    // Also capture top-level folderUri/workspacePaths if present
-    if (typeof parsed.folderUri === 'string') {
-      const n = normalizeWorkspacePath(parsed.folderUri);
-      if (n) uriSet.add(n);
-    }
+    collectFolderUris(parsed, uriSet);
 
     projectsById.set(id, {
       id,
@@ -390,7 +417,6 @@ async function loadSurfaceMetadata(geminiRealRoot, surfaceRealDir, env = process
                 if (n) workspaces.push(n);
               }
             }
-            const existing = convMeta.get(cid);
             const jsonEntry = {
               title: typeof summary.Title === 'string' ? summary.Title.trim() : '',
               preview: typeof summary.Preview === 'string' ? summary.Preview.trim() : '',
@@ -399,26 +425,11 @@ async function loadSurfaceMetadata(geminiRealRoot, surfaceRealDir, env = process
               updatedAt: pickLatestIso(summary.UpdatedAt, entry.last_modified_time),
               numSteps: typeof summary.NumSteps === 'number' ? summary.NumSteps : null,
               isInternal: Boolean(entry.is_internal || summary.Internal),
-              agentName: existing?.agentName || '',
-              parentConversationId: existing?.parentConversationId || '',
-              nestingDepth: existing?.nestingDepth || 0,
+              agentName: '',
+              parentConversationId: '',
+              nestingDepth: 0,
             };
-            if (existing) {
-              convMeta.set(cid, {
-                title: jsonEntry.title || existing.title,
-                preview: jsonEntry.preview || existing.preview,
-                projectId: jsonEntry.projectId || existing.projectId,
-                workspacePaths: dedupeWorkspaces([...existing.workspacePaths, ...jsonEntry.workspacePaths]),
-                updatedAt: pickLatestIso(existing.updatedAt, jsonEntry.updatedAt),
-                numSteps: jsonEntry.numSteps ?? existing.numSteps,
-                isInternal: Boolean(existing.isInternal || jsonEntry.isInternal),
-                agentName: existing.agentName,
-                parentConversationId: existing.parentConversationId,
-                nestingDepth: existing.nestingDepth,
-              });
-            } else {
-              convMeta.set(cid, jsonEntry);
-            }
+            convMeta.set(cid, mergeSessionMeta(convMeta.get(cid), jsonEntry));
           }
         }
       } catch {
@@ -817,6 +828,7 @@ export async function discoverWorkspaceState({
         updatedAt,
         artifactCount: artifacts.length,
         sizeBytes: sources.sizeBytes,
+        numSteps: convMetaEntry?.numSteps ?? null,
         isInternal,
         isSubagent,
         agentName,
