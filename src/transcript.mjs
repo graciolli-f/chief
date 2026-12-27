@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { safeReaddir, safeResolvePath } from './paths.mjs';
+import { normalizeWorkspacePath, safeReaddir, safeResolvePath } from './paths.mjs';
 import {
   PEM_BEGIN_RE,
   PEM_END_RE,
@@ -359,8 +359,29 @@ export function extractUserRequestText(rawContent) {
   return rawContent.replace(METADATA_BLOCK_RE, '').trim();
 }
 
+const INTERNAL_SESSION_PATH_RE =
+  /(?:^|\/)(?:\.system_generated|antigravity(?:-(?:cli|ide))?\/brain)(?:\/|$)/i;
+
+const NON_WORKSPACE_FILE_EXT_RE =
+  /\.(?:txt|log|jsonl|json|md|pbtxt|ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|c|cc|cpp|h|hpp|html|htm|css|scss|svg|png|jpg|jpeg|gif|webp|pdf|db|sqlite|sqlite3|sh|bash|zsh|yml|yaml|toml|xml|csv|lock)$/i;
+
 /**
- * Extract best-effort workspace path hints from raw system/user metadata text.
+ * Filter out obvious non-workspace paths when inferring workspaces from transcript text
+ * (e.g. internal Antigravity brain/.system_generated artifacts or individual source/log files).
+ */
+export function isPlausibleWorkspaceHint(candidate) {
+  const norm = normalizeWorkspacePath(candidate);
+  if (!norm) return false;
+  if (INTERNAL_SESSION_PATH_RE.test(norm)) return false;
+  if (NON_WORKSPACE_FILE_EXT_RE.test(norm)) return false;
+  // Reject mangled escaped-newline fragments like "...output.txt./n/nHere"
+  if (/\.[a-z0-9]{1,8}\.?\/n(?:\/n|$)/i.test(norm)) return false;
+  return true;
+}
+
+/**
+ * Extract best-effort workspace path hints from structured system/user metadata text.
+ * Avoids scraping arbitrary file:// links from prose or tool outputs.
  */
 export function extractWorkspaceHintsFromText(rawContent) {
   if (typeof rawContent !== 'string' || rawContent.length === 0) return [];
@@ -373,32 +394,43 @@ export function extractWorkspaceHintsFromText(rawContent) {
       .trim()
       .replace(/[.,;:'")\]}>]+$/, '');
     if (!cleaned || cleaned.length > 500 || seen.has(cleaned)) return;
+    if (!isPlausibleWorkspaceHint(cleaned)) return;
     seen.add(cleaned);
     hints.push(cleaned);
   };
 
-  // Match file:// URIs in metadata
-  const uriRe = /file:\/\/\/[^\s"'<>]+/gi;
+  // Match "Command Working Directory:"
+  const cwdRe = /Command Working Directory:\s*([^\r\n]+)/gi;
   let m;
-  while ((m = uriRe.exec(rawContent)) !== null) {
-    add(m[0]);
-    if (hints.length >= 10) break;
+  while ((m = cwdRe.exec(rawContent)) !== null) {
+    add(m[1]);
+    if (hints.length >= 10) return hints;
   }
 
-  // Match "Active Workspaces:" bullets or "Command Working Directory:"
-  const cwdMatch = /Command Working Directory:\s*([^\r\n]+)/i.exec(rawContent);
-  if (cwdMatch) add(cwdMatch[1]);
-
-  const activeBlock = /Active Workspaces:\s*\r?\n((?:\s*-\s*[^\r\n]+\r?\n?){1,5})/i.exec(rawContent);
-  if (activeBlock) {
-    for (const line of activeBlock[1].split(/\r?\n/)) {
+  // Match "Active Workspaces:" bullets
+  const activeBlockRe = /Active Workspaces:\s*\r?\n((?:\s*-\s*[^\r\n]+\r?\n?){1,5})/gi;
+  while ((m = activeBlockRe.exec(rawContent)) !== null) {
+    for (const line of m[1].split(/\r?\n/)) {
       const item = line
         .replace(/^\s*-\s*/, '')
         .replace(/<\/[A-Za-z0-9_:-]+>[\s\S]*$/, '')
         .trim();
       if (item && (item.startsWith('/') || /^[A-Za-z]:[\\/]/.test(item) || /^file:\/\//i.test(item))) {
         add(item);
+        if (hints.length >= 10) return hints;
       }
+    }
+  }
+
+  // Only inspect file:// URIs inside explicit Antigravity metadata blocks
+  const metaBlockRe =
+    /<(?:ADDITIONAL_METADATA|user_information)>([\s\S]*?)<\/(?:ADDITIONAL_METADATA|user_information)>/gi;
+  while ((m = metaBlockRe.exec(rawContent)) !== null) {
+    const uriRe = /file:\/\/\/[^\s"'<>]+/gi;
+    let u;
+    while ((u = uriRe.exec(m[1])) !== null) {
+      add(u[0]);
+      if (hints.length >= 10) return hints;
     }
   }
 
@@ -750,7 +782,12 @@ export async function peekTranscriptInfo(source) {
         if (!result.firstTimestamp && step.createdAt) {
           result.firstTimestamp = step.createdAt;
         }
-        if (step.rawContent && hintsSet.size < 6) {
+        if (
+          step.rawContent &&
+          hintsSet.size < 6 &&
+          (isExplicitUserStep(step) || isSystemStep(step)) &&
+          !isToolResultStep(step)
+        ) {
           for (const h of extractWorkspaceHintsFromText(step.rawContent)) {
             hintsSet.add(h);
           }
