@@ -23,6 +23,161 @@ const MAX_HISTORY_BYTES = 16 * 1024 * 1024;
 const MAX_PBTXT_BYTES = 64 * 1024;
 const MAX_METADATA_JSON_BYTES = 64 * 1024;
 
+// Known non-session internal storage directories that can appear directly under brain/
+const IGNORED_BRAIN_DIRS = new Set(['tempmediastorage']);
+
+let cachedSqliteModule;
+
+/**
+ * Lazily load Node's built-in node:sqlite module (Node >= 22.5) without emitting
+ * ExperimentalWarning noise on stderr. Returns null on older Node runtimes.
+ */
+async function loadNodeSqlite(env = process.env) {
+  if (env?.AGY_DISABLE_SQLITE === '1') return null;
+  if (cachedSqliteModule !== undefined) return cachedSqliteModule;
+
+  const origEmitWarning = process.emitWarning;
+  process.emitWarning = function filteredEmitWarning(warning, ...args) {
+    const msg = typeof warning === 'string' ? warning : warning?.message || '';
+    const type = typeof args[0] === 'string' ? args[0] : args[0]?.type || warning?.name || '';
+    if (type === 'ExperimentalWarning' && /SQLite/i.test(msg)) {
+      return;
+    }
+    return origEmitWarning.call(this, warning, ...args);
+  };
+
+  try {
+    const mod = await import('node:sqlite');
+    cachedSqliteModule = typeof mod?.DatabaseSync === 'function' ? mod : null;
+  } catch {
+    cachedSqliteModule = null;
+  } finally {
+    process.emitWarning = origEmitWarning;
+  }
+
+  return cachedSqliteModule;
+}
+
+function parseWorkspaceUrisColumn(raw) {
+  if (!raw || typeof raw !== 'string') return [];
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const list = [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === 'string') {
+            const n = normalizeWorkspacePath(item);
+            if (n) list.push(n);
+          }
+        }
+      }
+    } catch {
+      // ignore malformed JSON array
+    }
+  } else {
+    const n = normalizeWorkspacePath(trimmed);
+    if (n) list.push(n);
+  }
+  return dedupeWorkspaces(list);
+}
+
+/**
+ * Read authoritative session metadata from <surface>/conversation_summaries.db (read-only).
+ * Degrades cleanly if the DB does not exist, is locked/corrupt, or node:sqlite is unavailable.
+ */
+async function loadSqliteSummaries(geminiRealRoot, surfaceRealDir, convMeta, env = process.env) {
+  const dbPath = path.join(surfaceRealDir, 'conversation_summaries.db');
+  const resolved = safeResolveDirectFile(geminiRealRoot, surfaceRealDir, dbPath);
+  if (!resolved) return;
+
+  const sqlite = await loadNodeSqlite(env);
+  if (!sqlite) return;
+
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(resolved.realPath, { readOnly: true, timeout: 1000 });
+    const tableInfo = db.prepare('PRAGMA table_info(conversation_summaries)').all();
+    if (!Array.isArray(tableInfo) || tableInfo.length === 0) return;
+
+    const availableCols = new Set(tableInfo.map((c) => c?.name).filter(Boolean));
+    if (!availableCols.has('conversation_id')) return;
+
+    const wantedCols = [
+      'conversation_id',
+      'title',
+      'preview',
+      'step_count',
+      'last_modified_time',
+      'workspace_uris',
+      'project_id',
+      'agent_name',
+      'parent_conversation_id',
+      'nesting_depth',
+    ].filter((c) => availableCols.has(c));
+
+    const sql = `SELECT ${wantedCols.join(', ')} FROM conversation_summaries`;
+    const rows = db.prepare(sql).all();
+    for (const row of rows) {
+      const cid = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : '';
+      if (!isValidSegmentId(cid)) continue;
+
+      const title = typeof row.title === 'string' ? row.title.trim() : '';
+      const preview = typeof row.preview === 'string' ? row.preview.trim() : '';
+      const projectId = typeof row.project_id === 'string' ? row.project_id.trim() : '';
+      const workspacePaths = parseWorkspaceUrisColumn(row.workspace_uris);
+      const updatedAt = toIsoTimestamp(row.last_modified_time);
+      const numSteps = typeof row.step_count === 'number' && Number.isFinite(row.step_count) ? row.step_count : null;
+      const agentName = typeof row.agent_name === 'string' ? row.agent_name.trim() : '';
+      const parentConversationId =
+        typeof row.parent_conversation_id === 'string' ? row.parent_conversation_id.trim() : '';
+      const nestingDepth =
+        typeof row.nesting_depth === 'number' && Number.isFinite(row.nesting_depth) ? row.nesting_depth : 0;
+
+      const existing = convMeta.get(cid);
+      if (existing) {
+        convMeta.set(cid, {
+          title: existing.title || title,
+          preview: existing.preview || preview,
+          projectId: existing.projectId || projectId,
+          workspacePaths: dedupeWorkspaces([...existing.workspacePaths, ...workspacePaths]),
+          updatedAt: pickLatestIso(existing.updatedAt, updatedAt),
+          numSteps: existing.numSteps ?? numSteps,
+          isInternal: existing.isInternal,
+          agentName: existing.agentName || agentName,
+          parentConversationId: existing.parentConversationId || parentConversationId,
+          nestingDepth: existing.nestingDepth || nestingDepth,
+        });
+      } else {
+        convMeta.set(cid, {
+          title,
+          preview,
+          projectId,
+          workspacePaths,
+          updatedAt,
+          numSteps,
+          isInternal: false,
+          agentName,
+          parentConversationId,
+          nestingDepth,
+        });
+      }
+    }
+  } catch {
+    // Degrade safely on unreadable, locked, or malformed SQLite files
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
 function toIsoTimestamp(value) {
   if (value === null || value === undefined || value === '') return null;
   if (typeof value === 'number' && Number.isFinite(value)) {
@@ -38,7 +193,11 @@ function toIsoTimestamp(value) {
     if (/^\d+$/.test(trimmed)) {
       return toIsoTimestamp(Number(trimmed));
     }
-    const d = new Date(trimmed);
+    // Normalize SQLite datetime strings ("YYYY-MM-DD HH:MM:SS.ffffff+00:00") to ISO-8601
+    const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(trimmed)
+      ? trimmed.replace(' ', 'T')
+      : trimmed;
+    const d = new Date(normalized);
     return Number.isNaN(d.getTime()) ? null : d.toISOString();
   }
   return null;
@@ -188,13 +347,16 @@ function loadConfigProjects(geminiRealRoot) {
 }
 
 /**
- * Parse plain-text caches and history.jsonl under a single surface directory.
+ * Parse SQLite summary database, plain-text caches, and history.jsonl under a single surface directory.
  */
-function loadSurfaceMetadata(geminiRealRoot, surfaceRealDir) {
+async function loadSurfaceMetadata(geminiRealRoot, surfaceRealDir, env = process.env) {
   const convMeta = new Map(); // conversationId -> summary entry
   const lastConvWorkspaces = new Map(); // conversationId -> Set<normalizedWorkspace>
   const historyByConv = new Map(); // conversationId -> { workspaces: Set, firstDisplay, latestTimestamp }
   const workspaceToProjectId = new Map(); // compareKey -> projectId
+
+  // 0. conversation_summaries.db (Desktop App authoritative SQLite metadata)
+  await loadSqliteSummaries(geminiRealRoot, surfaceRealDir, convMeta, env);
 
   const cacheDirPath = path.join(surfaceRealDir, 'cache');
   const cacheDir = safeResolvePath(geminiRealRoot, surfaceRealDir, cacheDirPath, {
@@ -228,7 +390,8 @@ function loadSurfaceMetadata(geminiRealRoot, surfaceRealDir) {
                 if (n) workspaces.push(n);
               }
             }
-            convMeta.set(cid, {
+            const existing = convMeta.get(cid);
+            const jsonEntry = {
               title: typeof summary.Title === 'string' ? summary.Title.trim() : '',
               preview: typeof summary.Preview === 'string' ? summary.Preview.trim() : '',
               projectId: typeof summary.ProjectID === 'string' ? summary.ProjectID.trim() : '',
@@ -236,7 +399,26 @@ function loadSurfaceMetadata(geminiRealRoot, surfaceRealDir) {
               updatedAt: pickLatestIso(summary.UpdatedAt, entry.last_modified_time),
               numSteps: typeof summary.NumSteps === 'number' ? summary.NumSteps : null,
               isInternal: Boolean(entry.is_internal || summary.Internal),
-            });
+              agentName: existing?.agentName || '',
+              parentConversationId: existing?.parentConversationId || '',
+              nestingDepth: existing?.nestingDepth || 0,
+            };
+            if (existing) {
+              convMeta.set(cid, {
+                title: jsonEntry.title || existing.title,
+                preview: jsonEntry.preview || existing.preview,
+                projectId: jsonEntry.projectId || existing.projectId,
+                workspacePaths: dedupeWorkspaces([...existing.workspacePaths, ...jsonEntry.workspacePaths]),
+                updatedAt: pickLatestIso(existing.updatedAt, jsonEntry.updatedAt),
+                numSteps: jsonEntry.numSteps ?? existing.numSteps,
+                isInternal: Boolean(existing.isInternal || jsonEntry.isInternal),
+                agentName: existing.agentName,
+                parentConversationId: existing.parentConversationId,
+                nestingDepth: existing.nestingDepth,
+              });
+            } else {
+              convMeta.set(cid, jsonEntry);
+            }
           }
         }
       } catch {
@@ -532,7 +714,7 @@ export async function discoverWorkspaceState({
     if (!surfaceResolved) continue;
 
     const surfaceRealDir = surfaceResolved.realPath;
-    const meta = loadSurfaceMetadata(geminiRealRoot, surfaceRealDir);
+    const meta = await loadSurfaceMetadata(geminiRealRoot, surfaceRealDir, env);
     for (const [k, v] of meta.workspaceToProjectId.entries()) {
       if (!extraWorkspaceToProjectId.has(k)) {
         extraWorkspaceToProjectId.set(k, v);
@@ -549,6 +731,7 @@ export async function discoverWorkspaceState({
 
     for (const entry of brainEntries) {
       if (!entry.isDirectory()) continue;
+      if (IGNORED_BRAIN_DIRS.has(entry.name.toLowerCase())) continue;
       if (!isValidSegmentId(entry.name)) continue;
       const conversationId = entry.name;
       const candidateDir = path.join(brainRealDir, conversationId);
