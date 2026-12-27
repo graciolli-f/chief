@@ -1,0 +1,32 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-sessions",
+  "displayName": "Session Explorer",
+  "description": "Read-only local access to all Antigravity projects, sessions, transcripts, and artifacts across Desktop App, CLI, and IDE. No hooks, rules, or writes.",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "List all my local projects with recent session activity and group them into personal site vs company portfolio candidates.",
+    "Search my recent sessions from the last 14 days for shipped milestones, architectural decisions, or unresolved bugs and draft a changelog digest.",
+    "Inspect my active local projects and artifacts, then help me write a weekly /automation prompt that checks for communities or Reddit threads asking for something like them."
+  ],
+  "author": {
+    "name": "Fernanda Graciolli",
+    "url": "https://github.com/graciolli-f"
+  },
+  "homepage": "https://github.com/graciolli-f/chief#readme",
+  "repository": "https://github.com/graciolli-f/chief",
+  "license": "MIT",
+  "keywords": [
+    "agy-sessions",
+    "sessions",
+    "transcripts",
+    "artifacts",
+    "projects",
+    "history",
+    "search",
+    "read-only",
+    "local",
+    "automation"
+  ]
+}

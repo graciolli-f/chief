@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="51" y1="51" x2="461" y2="461" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A2238"/>
+      <stop offset="100%" stop-color="#0D1220"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="274" y1="264" x2="392" y2="382" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded square badge with 10% transparent padding (51px on 512px) -->
+  <rect x="51" y="51" width="410" height="410" rx="92" fill="url(#bg)" stroke="#94A3B8" stroke-opacity="0.35" stroke-width="3"/>
+
+  <!-- Back session card -->
+  <rect x="122" y="127" width="196" height="176" rx="22" fill="#1E293B" stroke="#475569" stroke-width="5"/>
+
+  <!-- Front session transcript card -->
+  <rect x="146" y="155" width="204" height="196" rx="24" fill="#0F172A" stroke="#818CF8" stroke-width="6"/>
+
+  <!-- Transcript lines inside front card -->
+  <circle cx="184" cy="199" r="9" fill="#38BDF8"/>
+  <rect x="204" y="191" width="108" height="16" rx="8" fill="#F1F5F9"/>
+  <rect x="176" y="233" width="136" height="14" rx="7" fill="#94A3B8"/>
+  <rect x="176" y="263" width="96" height="14" rx="7" fill="#64748B"/>
+  <rect x="176" y="293" width="66" height="14" rx="7" fill="#475569"/>
+
+  <!-- Search / read-only inspector lens -->
+  <circle cx="318" cy="311" r="56" fill="#0F1526"/>
+  <circle cx="318" cy="311" r="44" fill="#132238" stroke="url(#accent)" stroke-width="12"/>
+  <path d="M296 297 A26 26 0 0 1 316 285" stroke="#BAE6FD" stroke-width="6" stroke-linecap="round"/>
+  <line x1="352" y1="345" x2="384" y2="377" stroke="url(#accent)" stroke-width="16" stroke-linecap="round"/>
+</svg>

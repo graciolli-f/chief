@@ -1,0 +1,23 @@
+# Dependencies (none expected at runtime)
+node_modules/
+
+# Logs and local debug output
+*.log
+npm-debug.log*
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Test coverage and temporary files
+coverage/
+.tmp/
+tmp/
+
+# Environment and local secrets
+.env
+.env.*
