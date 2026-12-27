@@ -18,7 +18,7 @@ Read-only local access to all of your Antigravity projects, sessions, transcript
   - Local Remote Control sessions stored in those directories
   - Local project definitions (`~/.gemini/config/projects/*.json`)
 - **Not covered**: Isolated cloud Remote Agent sessions (their transcripts run inside remote containers and are not stored in local `~/.gemini`).
-- **Prerequisites**: Node.js `>= 18.0.0` (tested on Node 22). Uses Node.js built-ins only—no `npm install`, no build step, no native SQLite driver. Works on macOS, Linux, and Windows.
+- **Prerequisites**: Node.js `>= 18.0.0` (tested on Node 22 and 24). Uses Node.js built-ins only—no `npm install`, no build step, no third-party native SQLite driver (uses Node's built-in `node:sqlite` read-only on Node `>= 22.5` to read `conversation_summaries.db`, with automatic fallback on Node 18–21). Works on macOS, Linux, and Windows.
 
 ---
 
@@ -104,7 +104,7 @@ List local sessions across App, CLI, and IDE with optional project, surface, and
 | `since` | ISO-8601 string | — | Include only sessions updated at or after this date/timestamp. |
 | `limit` | integer (`1`–`100`) | `25` | Maximum number of sessions to return. |
 | `offset` | integer (`>= 0`) | `0` | Pagination offset. |
-| `includeInternal` | boolean | `false` | Include internal background sessions flagged in metadata caches. |
+| `includeInternal` | boolean | `false` | Include internal background and spawned subagent/swarm worker sessions. |
 
 ### 3. `get_project_overview`
 
@@ -134,6 +134,7 @@ Stream-search local transcripts and text artifacts for a keyword or phrase, retu
 | `limit` | integer (`1`–`100`) | `20` | Maximum total matches to return. |
 | `maxMatchesPerSession` | integer (`1`–`20`) | `3` | Maximum matches to return from any single session. |
 | `maxSnippetChars` | integer (`40`–`1000`) | `240` | Maximum characters per returned snippet. |
+| `includeInternal` | boolean | `false` | Include internal background and spawned subagent/swarm worker sessions in search. |
 
 ### 5. `read_session`
 
