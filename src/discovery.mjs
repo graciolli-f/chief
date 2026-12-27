@@ -533,14 +533,17 @@ async function loadSurfaceMetadata(geminiRealRoot, surfaceRealDir, env = process
   };
 }
 
-function readAnnotationTitle(geminiRealRoot, annotationsRealDir, conversationId) {
-  if (!annotationsRealDir || !isValidSegmentId(conversationId)) return '';
+function readAnnotationInfo(geminiRealRoot, annotationsRealDir, conversationId) {
+  if (!annotationsRealDir || !isValidSegmentId(conversationId)) {
+    return { title: '', archived: false };
+  }
   const pbtxtPath = path.join(annotationsRealDir, `${conversationId}.pbtxt`);
   const data = safeReadBoundedText(geminiRealRoot, annotationsRealDir, pbtxtPath, MAX_PBTXT_BYTES);
-  if (!data) return '';
-  const match = /^title:\s*"((?:[^"\\]|\\.)*)"/m.exec(data.text);
-  if (!match) return '';
-  return unescapePbtxtString(match[1]).trim();
+  if (!data) return { title: '', archived: false };
+  const match = /(?:^|\s)title:\s*"((?:[^"\\]|\\.)*)"/m.exec(data.text);
+  const title = match ? unescapePbtxtString(match[1]).trim() : '';
+  const archived = /\barchived:\s*true\b/.test(data.text);
+  return { title, archived };
 }
 
 /**
@@ -747,7 +750,16 @@ export async function discoverWorkspaceState({
 
       const sessionRealDir = sessionResolved.realPath;
       const convMetaEntry = meta.convMeta.get(conversationId) || null;
-      const isInternal = Boolean(convMetaEntry?.isInternal);
+      const agentName = cleanTitle(convMetaEntry?.agentName || '') || null;
+      const parentConversationId =
+        typeof convMetaEntry?.parentConversationId === 'string' &&
+        isValidSegmentId(convMetaEntry.parentConversationId)
+          ? convMetaEntry.parentConversationId
+          : null;
+      const isSubagent = Boolean(
+        agentName || parentConversationId || (convMetaEntry?.nestingDepth || 0) > 0
+      );
+      const isInternal = Boolean(convMetaEntry?.isInternal || isSubagent);
       if (isInternal && !includeInternal) continue;
 
       const histEntry = meta.historyByConv.get(conversationId) || null;
@@ -763,9 +775,10 @@ export async function discoverWorkspaceState({
       if (histEntry?.workspaces) workspaceCandidates.push(...histEntry.workspaces);
       if (lastConvWs) workspaceCandidates.push(...lastConvWs);
 
+      const annotation = readAnnotationInfo(geminiRealRoot, meta.annotationsRealDir, conversationId);
       let title =
         cleanTitle(convMetaEntry?.title) ||
-        cleanTitle(readAnnotationTitle(geminiRealRoot, meta.annotationsRealDir, conversationId)) ||
+        cleanTitle(annotation.title) ||
         cleanTitle(convMetaEntry?.preview) ||
         cleanTitle(histEntry?.firstDisplay);
 
@@ -778,6 +791,10 @@ export async function discoverWorkspaceState({
         if (workspaceCandidates.length === 0 && peeked.workspaceHints.length > 0) {
           workspaceCandidates.push(...peeked.workspaceHints);
         }
+      }
+
+      if (!title && agentName) {
+        title = `[subagent: ${agentName}]`;
       }
 
       const workspacePaths = dedupeWorkspaces(workspaceCandidates);
@@ -801,6 +818,10 @@ export async function discoverWorkspaceState({
         artifactCount: artifacts.length,
         sizeBytes: sources.sizeBytes,
         isInternal,
+        isSubagent,
+        agentName,
+        parentConversationId,
+        archived: annotation.archived,
       });
     }
   }

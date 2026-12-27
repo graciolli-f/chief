@@ -118,7 +118,8 @@ export const TOOL_DEFINITIONS = Object.freeze([
         includeInternal: {
           type: 'boolean',
           default: false,
-          description: 'Include internal background sessions flagged in metadata caches (default: false).',
+          description:
+            'Include internal background and spawned subagent/swarm worker sessions (default: false).',
         },
       },
     },
@@ -236,6 +237,12 @@ export const TOOL_DEFINITIONS = Object.freeze([
           maximum: 1000,
           default: 240,
           description: 'Maximum characters per returned snippet (40-1000, default: 240).',
+        },
+        includeInternal: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Include internal background and spawned subagent/swarm worker sessions in search (default: false).',
         },
       },
       required: ['query'],
@@ -413,7 +420,7 @@ function filterSessionsBySince(sessions, sinceMs) {
 }
 
 function formatSessionListItem(s) {
-  return {
+  const item = {
     conversationId: s.conversationId,
     title: s.title,
     surface: s.surface,
@@ -424,6 +431,11 @@ function formatSessionListItem(s) {
     artifactCount: s.artifactCount,
     sizeBytes: s.sizeBytes,
   };
+  if (s.archived) item.archived = true;
+  if (s.isSubagent) item.isSubagent = true;
+  if (s.agentName) item.agentName = s.agentName;
+  if (s.parentConversationId) item.parentConversationId = s.parentConversationId;
+  return item;
 }
 
 /**
@@ -773,8 +785,9 @@ async function handleSearchSessions(rawArgs, env) {
     max: 1000,
     defaultValue: 240,
   });
+  const includeInternal = parseBoolArg(args.includeInternal, 'includeInternal', false);
 
-  const state = await discoverWorkspaceState({ env, surfaceFilter: surface });
+  const state = await discoverWorkspaceState({ env, surfaceFilter: surface, includeInternal });
   if (!state.geminiHomeExists) {
     return {
       _meta: UNTRUSTED_DATA_META,
@@ -918,17 +931,7 @@ async function handleReadSession(rawArgs, env) {
   }
 
   const { session, geminiRealRoot, otherSurfaces } = found;
-  const header = {
-    conversationId: session.conversationId,
-    title: session.title,
-    surface: session.surface,
-    project: session.project,
-    projectName: session.projectName,
-    workspacePaths: session.workspacePaths,
-    updatedAt: session.updatedAt,
-    artifactCount: session.artifactCount,
-    sizeBytes: session.sizeBytes,
-  };
+  const header = formatSessionListItem(session);
   if (otherSurfaces.length > 0) {
     header.otherSurfaces = otherSurfaces;
   }
