@@ -567,8 +567,20 @@ async function handleGetProjectOverview(rawArgs, env) {
   const responseCap = Math.min(compactMode ? 180 : 360, Math.max(40, Math.floor(maxChars / 8)));
   const artifactSummaryCap = Math.min(compactMode ? 100 : 200, Math.max(40, Math.floor(maxChars / 10)));
 
+  const scopeNote = 'Confined strictly to local ~/.gemini project configs, transcripts, and session artifacts.';
+  const envelopeBaseLen = JSON.stringify({
+    _meta: UNTRUSTED_DATA_META,
+    geminiHomeExists: true,
+    scopeNote,
+    totalMatchedProjects,
+    returnedProjects: totalMatchedProjects,
+    truncated: true,
+    maxChars,
+    projects: [],
+  }).length;
+
   const projectDigests = [];
-  let usedChars = 320; // reserve envelope overhead
+  let usedChars = envelopeBaseLen;
   let truncated = totalMatchedProjects > targetProjects.length;
 
   for (const proj of targetProjects) {
@@ -582,7 +594,7 @@ async function handleGetProjectOverview(rawArgs, env) {
       lastActiveAt: proj.lastActiveAt,
       recentSessions: [],
     };
-    const projHeaderLen = JSON.stringify(baseProjObj).length;
+    const projHeaderLen = JSON.stringify(baseProjObj).length + (projectDigests.length > 0 ? 1 : 0);
     if (usedChars + projHeaderLen > maxChars && projectDigests.length > 0) {
       truncated = true;
       break;
@@ -621,7 +633,7 @@ async function handleGetProjectOverview(rawArgs, env) {
         artifacts: [],
       };
 
-      const sessBaseLen = JSON.stringify(sessionDigest).length;
+      const sessBaseLen = JSON.stringify(sessionDigest).length + (recentSessions.length > 0 ? 1 : 0);
       if (usedChars + sessBaseLen > maxChars && (projectDigests.length > 0 || recentSessions.length > 0)) {
         truncated = true;
         break;
@@ -663,7 +675,7 @@ async function handleGetProjectOverview(rawArgs, env) {
             }
           }
 
-          const itemLen = JSON.stringify(item).length + 2;
+          const itemLen = JSON.stringify(item).length + (sessionDigest.artifacts.length > 0 ? 1 : 0);
           if (usedChars + itemLen > maxChars) {
             truncated = true;
             break;
@@ -683,7 +695,7 @@ async function handleGetProjectOverview(rawArgs, env) {
   return {
     _meta: UNTRUSTED_DATA_META,
     geminiHomeExists: true,
-    scopeNote: 'Confined strictly to local ~/.gemini project configs, transcripts, and session artifacts.',
+    scopeNote,
     totalMatchedProjects,
     returnedProjects: projectDigests.length,
     truncated,
