@@ -103,16 +103,18 @@ export function resolveTranscriptSources(geminiRealRoot, sessionRealDir) {
     };
   }
 
-  const fullFile = safeResolvePath(
+  const rawFullFile = safeResolvePath(
     geminiRealRoot,
     sessionRealDir,
     path.join(logsDir.realPath, 'transcript_full.jsonl')
   );
-  const compactFile = safeResolvePath(
+  const rawCompactFile = safeResolvePath(
     geminiRealRoot,
     sessionRealDir,
     path.join(logsDir.realPath, 'transcript.jsonl')
   );
+  const fullFile = rawFullFile && rawFullFile.stat.size > 0 ? rawFullFile : null;
+  const compactFile = rawCompactFile && rawCompactFile.stat.size > 0 ? rawCompactFile : null;
 
   let fullSource = null;
   let fastSource = null;
@@ -387,7 +389,7 @@ export function isPlausibleWorkspaceHint(candidate) {
 
 /**
  * Extract best-effort workspace path hints from structured system/user metadata text.
- * Avoids scraping arbitrary file:// links from prose or tool outputs.
+ * Excludes untrusted <USER_REQUEST> bodies and prioritizes explicit metadata blocks.
  */
 export function extractWorkspaceHintsFromText(rawContent) {
   if (typeof rawContent !== 'string' || rawContent.length === 0) return [];
@@ -405,40 +407,52 @@ export function extractWorkspaceHintsFromText(rawContent) {
     hints.push(cleaned);
   };
 
-  // Match "Command Working Directory:"
-  const cwdRe = /Command Working Directory:\s*([^\r\n]+)/gi;
-  let m;
-  while ((m = cwdRe.exec(rawContent)) !== null) {
-    add(m[1]);
+  const scanStructuredLabels = (text, includeFileUris = false) => {
+    const cwdRe = /Command Working Directory:\s*([^\r\n]+)/gi;
+    let m;
+    while ((m = cwdRe.exec(text)) !== null) {
+      add(m[1]);
+      if (hints.length >= 10) return;
+    }
+
+    const activeBlockRe = /Active Workspaces:\s*\r?\n((?:\s*-\s*[^\r\n]+\r?\n?){1,5})/gi;
+    while ((m = activeBlockRe.exec(text)) !== null) {
+      for (const line of m[1].split(/\r?\n/)) {
+        const item = line
+          .replace(/^\s*-\s*/, '')
+          .replace(/<\/[A-Za-z0-9_:-]+>[\s\S]*$/, '')
+          .trim();
+        if (item && (item.startsWith('/') || /^[A-Za-z]:[\\/]/.test(item) || /^file:\/\//i.test(item))) {
+          add(item);
+          if (hints.length >= 10) return;
+        }
+      }
+    }
+
+    if (includeFileUris) {
+      const uriRe = /file:\/\/\/[^\s"'<>]+/gi;
+      let u;
+      while ((u = uriRe.exec(text)) !== null) {
+        add(u[0]);
+        if (hints.length >= 10) return;
+      }
+    }
+  };
+
+  // Strip untrusted <USER_REQUEST> content so pasted logs never displace host metadata
+  const nonUserContent = rawContent.replace(/<USER_REQUEST>[\s\S]*?<\/USER_REQUEST>/gi, '');
+
+  // 1. Prioritize explicit Antigravity metadata blocks
+  const metaBlockRe =
+    /<(?:ADDITIONAL_METADATA|user_information)>([\s\S]*?)<\/(?:ADDITIONAL_METADATA|user_information)>/gi;
+  let blockMatch;
+  while ((blockMatch = metaBlockRe.exec(nonUserContent)) !== null) {
+    scanStructuredLabels(blockMatch[1], true);
     if (hints.length >= 10) return hints;
   }
 
-  // Match "Active Workspaces:" bullets
-  const activeBlockRe = /Active Workspaces:\s*\r?\n((?:\s*-\s*[^\r\n]+\r?\n?){1,5})/gi;
-  while ((m = activeBlockRe.exec(rawContent)) !== null) {
-    for (const line of m[1].split(/\r?\n/)) {
-      const item = line
-        .replace(/^\s*-\s*/, '')
-        .replace(/<\/[A-Za-z0-9_:-]+>[\s\S]*$/, '')
-        .trim();
-      if (item && (item.startsWith('/') || /^[A-Za-z]:[\\/]/.test(item) || /^file:\/\//i.test(item))) {
-        add(item);
-        if (hints.length >= 10) return hints;
-      }
-    }
-  }
-
-  // Only inspect file:// URIs inside explicit Antigravity metadata blocks
-  const metaBlockRe =
-    /<(?:ADDITIONAL_METADATA|user_information)>([\s\S]*?)<\/(?:ADDITIONAL_METADATA|user_information)>/gi;
-  while ((m = metaBlockRe.exec(rawContent)) !== null) {
-    const uriRe = /file:\/\/\/[^\s"'<>]+/gi;
-    let u;
-    while ((u = uriRe.exec(m[1])) !== null) {
-      add(u[0]);
-      if (hints.length >= 10) return hints;
-    }
-  }
+  // 2. Fallback to structured labels in remaining non-user-request system text
+  scanStructuredLabels(nonUserContent, false);
 
   return hints;
 }
@@ -868,6 +882,9 @@ export async function summarizeTranscript(source, { maxChars = 6000 } = {}) {
   let bestAssistantOrder = null;
   let bestAssistantRaw = '';
 
+  let firstTimestampMs = Infinity;
+  let lastTimestampMs = -Infinity;
+
   await streamBoundedLines(source.files, (lineInfo) => {
     const step = parseStepLine(lineInfo);
     if (!step) return true;
@@ -881,11 +898,23 @@ export async function summarizeTranscript(source, { maxChars = 6000 } = {}) {
     if (step.truncatedFields.length > 0) summary.hasTruncatedFields = true;
 
     if (step.createdAt) {
-      if (!summary.firstTimestamp || step.createdAt < summary.firstTimestamp) {
-        summary.firstTimestamp = step.createdAt;
-      }
-      if (!summary.lastTimestamp || step.createdAt > summary.lastTimestamp) {
-        summary.lastTimestamp = step.createdAt;
+      const parsedMs = Date.parse(step.createdAt);
+      if (!Number.isNaN(parsedMs)) {
+        if (parsedMs < firstTimestampMs) {
+          firstTimestampMs = parsedMs;
+          summary.firstTimestamp = step.createdAt;
+        }
+        if (parsedMs > lastTimestampMs) {
+          lastTimestampMs = parsedMs;
+          summary.lastTimestamp = step.createdAt;
+        }
+      } else {
+        if (!summary.firstTimestamp || step.createdAt < summary.firstTimestamp) {
+          summary.firstTimestamp = step.createdAt;
+        }
+        if (!summary.lastTimestamp || step.createdAt > summary.lastTimestamp) {
+          summary.lastTimestamp = step.createdAt;
+        }
       }
     }
 
@@ -1008,9 +1037,8 @@ export async function readTranscriptTurns(
   };
   if (!source || !source.files || source.files.length === 0) return empty;
 
-  // Pass 1: build lightweight step ordering index & FIFO tool pairing
-  const indexEntries = [];
-  const pendingToolNames = [];
+  // Pass 1: build lightweight step index, sort into logical step order, then pair FIFO tool calls
+  const rawEntries = [];
   let malformedLines = 0;
   let oversizedLines = 0;
 
@@ -1023,16 +1051,12 @@ export async function readTranscriptTurns(
     }
     if (step.oversized) oversizedLines++;
 
-    let pairedToolName;
-    if (step.type === 'PLANNER_RESPONSE' && step.toolCalls.length > 0) {
-      for (const tc of step.toolCalls) {
-        if (tc && typeof tc.name === 'string') {
-          pendingToolNames.push(tc.name);
-        }
-      }
-    } else if (isToolResultStep(step) && pendingToolNames.length > 0) {
-      pairedToolName = pendingToolNames.shift();
-    }
+    const toolCallNames =
+      step.type === 'PLANNER_RESPONSE' && step.toolCalls.length > 0
+        ? step.toolCalls
+            .filter((tc) => tc && typeof tc.name === 'string')
+            .map((tc) => tc.name)
+        : null;
 
     let include = true;
     if (isSystemStep(step) && !includeSystem) {
@@ -1041,18 +1065,38 @@ export async function readTranscriptTurns(
       include = false;
     }
 
-    if (include) {
-      indexEntries.push({
-        stepIndex: step.stepIndex,
-        lineIndex: step.lineIndex,
-        pairedToolName,
-      });
-    }
+    rawEntries.push({
+      stepIndex: step.stepIndex,
+      lineIndex: step.lineIndex,
+      include,
+      isToolResult: isToolResultStep(step),
+      toolCallNames,
+    });
     return true;
   });
 
-  // Stable sort by (stepIndex, lineIndex)
-  indexEntries.sort((a, b) => a.stepIndex - b.stepIndex || a.lineIndex - b.lineIndex);
+  // Stable sort by (stepIndex, lineIndex) BEFORE FIFO tool pairing
+  rawEntries.sort((a, b) => a.stepIndex - b.stepIndex || a.lineIndex - b.lineIndex);
+
+  const pendingToolNames = [];
+  const indexEntries = [];
+  for (const entry of rawEntries) {
+    let pairedToolName;
+    if (entry.toolCallNames) {
+      for (const name of entry.toolCallNames) {
+        pendingToolNames.push(name);
+      }
+    } else if (entry.isToolResult && pendingToolNames.length > 0) {
+      pairedToolName = pendingToolNames.shift();
+    }
+    if (entry.include) {
+      indexEntries.push({
+        stepIndex: entry.stepIndex,
+        lineIndex: entry.lineIndex,
+        pairedToolName,
+      });
+    }
+  }
 
   const totalSteps = indexEntries.length;
   const targetSlice = indexEntries.slice(offset, offset + limit);
