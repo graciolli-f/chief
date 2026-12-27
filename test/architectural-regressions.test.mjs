@@ -329,4 +329,68 @@ describe('architectural pillars (Pillars 1-4)', () => {
     assert.equal(Date.parse(summary.summary.firstTimestamp), Date.parse('2026-07-01T12:00:00Z'));
     assert.equal(Date.parse(summary.summary.lastTimestamp), Date.parse('2026-07-01T12:00:00.900Z'));
   });
+
+  it('Streaming seam hardening: blocks PEM & token redaction bypasses across 64 KiB seams, blocks cross-window search oracle, and reports same-session artifact truncation', async (t) => {
+    const { put, writeTranscript, call, sessionRel, logsRel } = createFixture(t);
+
+    // 1. Secret oracle across exact 64 KiB boundary in an oversized (>512 KiB) JSONL line
+    const linePrefix = '{"step_index":0,"source":"MODEL","type":"GENERIC","content":"';
+    const splitLeft = 'ghp_SEAM';
+    const pad1 = 65536 - Buffer.byteLength(linePrefix, 'utf8') - Buffer.byteLength(splitLeft, 'utf8');
+    put(
+      `${logsRel}/transcript_full.jsonl`,
+      `${linePrefix}${'X'.repeat(pad1)} ${splitLeft}1234567890abcdefghijklmnop ${'Y'.repeat(550000)} TailEndMarker"}\n`
+    );
+    const oracleHit = await call('search_sessions', { query: 'ghp_SEAM', scope: 'transcripts' });
+    assert.equal(oracleHit.matchCount, 0, 'Secret straddling 64 KiB window must not match');
+    const tailHit = await call('search_sessions', { query: 'TailEndMarker', scope: 'transcripts' });
+    assert.equal(tailHit.matchCount, 1, 'Legitimate match in final guard tail must still match via flush()');
+
+    // 2. PEM private key and ghp_ token straddling exact 130,560 single-line flush seam in artifact_content
+    const pemLeft = '-----BEGIN RSA ';
+    const padPem = 130560 - pemLeft.length;
+    put(
+      `${sessionRel}/longpem.txt`,
+      `${'A'.repeat(padPem)}${pemLeft}PRIVATE KEY-----\\nMIIE_SPLIT_SECRET_999999\\n-----END RSA PRIVATE KEY----- ${'B'.repeat(2000)}`
+    );
+    const pemSlice = await call('read_session', {
+      conversationId: 's1',
+      mode: 'artifact_content',
+      artifactName: 'longpem.txt',
+      offset: 130530,
+      maxChars: 200,
+    });
+    assert.equal(pemSlice.content.includes('MIIE_SPLIT_SECRET_999999'), false);
+    assert.ok(pemSlice.content.includes('[REDACTED_PRIVATE_KEY]'));
+
+    const tokLeft = 'ghp_SPLIT';
+    const padTok = 130560 - tokLeft.length;
+    put(
+      `${sessionRel}/longtok.txt`,
+      `${'A'.repeat(padTok - 1)} ${tokLeft}1234567890abcdefghijklmnop ${'B'.repeat(2000)}`
+    );
+    const tokSlice = await call('read_session', {
+      conversationId: 's1',
+      mode: 'artifact_content',
+      artifactName: 'longtok.txt',
+      offset: 130530,
+      maxChars: 200,
+    });
+    assert.equal(tokSlice.content.includes('ghp_SPLIT'), false);
+    assert.ok(tokSlice.content.includes('[REDACTED]'));
+
+    // 3. Same-session transcript + artifact hits with limit=1 reports truncated: true
+    writeTranscript([
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: 'uniqueKeywordInBoth',
+      },
+    ]);
+    put(`${sessionRel}/art.md`, 'uniqueKeywordInBoth\n');
+    const bothRes = await call('search_sessions', { query: 'uniqueKeywordInBoth', limit: 1 });
+    assert.equal(bothRes.matchCount, 1);
+    assert.equal(bothRes.truncated, true);
+  });
 });

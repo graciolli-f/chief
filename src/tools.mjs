@@ -832,15 +832,24 @@ async function handleSearchSessions(rawArgs, env) {
       }
     }
 
-    if ((scope === 'all' || scope === 'artifacts') && sessionHits < maxMatchesPerSession && matches.length < limit) {
+    if ((scope === 'all' || scope === 'artifacts') && sess.artifactCount > 0) {
       const artifacts = listSessionArtifacts(state.geminiRealRoot, sess.sessionRealDir, {
         includeMetadata: false,
       });
       for (const art of artifacts) {
         const left = Math.min(maxMatchesPerSession - sessionHits, limit - matches.length);
         if (left <= 0) {
-          truncated = true;
-          break;
+          if (truncated) break;
+          const probe = await searchArtifactFile(state.geminiRealRoot, sess.sessionRealDir, art, query, {
+            caseSensitive,
+            maxMatches: 1,
+            maxSnippetChars,
+          });
+          if (probe.matches.length > 0 || probe.truncated) {
+            truncated = true;
+            break;
+          }
+          continue;
         }
         const aRes = await searchArtifactFile(state.geminiRealRoot, sess.sessionRealDir, art, query, {
           caseSensitive,

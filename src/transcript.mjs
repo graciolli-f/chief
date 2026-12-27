@@ -1364,13 +1364,42 @@ function stripStreamingPrivateKeyBlocks(chunkStr, inBlock) {
 }
 
 /**
+ * Find a safe cut offset near targetCut in a long single-line string so we never bisect
+ * PEM/PGP headers ("-----BEGIN ...-----") or non-delimiter secret tokens across chunk flushes.
+ */
+function findSafeChunkCut(str, targetCut) {
+  let cut = Math.max(0, Math.min(str.length, targetCut));
+  if (cut === 0 || cut >= str.length) return cut;
+
+  // 1. Never bisect a PEM/PGP "-----BEGIN ..." or "-----END ..." marker
+  const dashIdx = str.lastIndexOf('-----', cut);
+  if (dashIdx !== -1 && cut - dashIdx <= 128) {
+    cut = dashIdx;
+  }
+
+  // 2. Back up to a delimiter if a token straddles the cut (bounded lookback for zero-space blobs)
+  let probe = cut;
+  const minProbe = Math.max(0, cut - 512);
+  while (probe > minProbe && !/[\s,;{}()[\]"']/.test(str[probe - 1])) {
+    probe--;
+  }
+  if (probe > minProbe && probe < cut) {
+    cut = probe;
+  }
+
+  return cut > 0 ? cut : targetCut;
+}
+
+/**
  * Create a reusable stateful PEM-aware chunked text matcher shared by oversized transcript lines
  * and long artifact lines. Scans arbitrarily large lines continuously from byte 0 in bounded 64 KiB
- * overlapping windows with zero blind spots.
+ * overlapping windows with zero blind spots and a trailing secret-guard window so tokens crossing
+ * chunk boundaries are never matched before being seen complete and redacted.
  */
 function createPemChunkSearcher(query, { caseSensitive = false, maxSnippetChars = 240 } = {}) {
   const needle = caseSensitive ? query : query.toLowerCase();
-  const overlapSize = Math.min(1024, Math.max(128, query.length + 256));
+  const guardTail = 256;
+  const overlapSize = Math.min(1536, Math.max(guardTail + 128, query.length + guardTail + 128));
   const windowSize = 64 * 1024;
 
   let inPrivateKeyBlock = false;
@@ -1401,12 +1430,17 @@ function createPemChunkSearcher(query, { caseSensitive = false, maxSnippetChars 
 
     let snippet = null;
     if (safeText) {
-      snippet = matchRedactedText(safeText);
-      overlapTail = !nextInBlock
-        ? safeText.length > overlapSize
-          ? safeText.slice(-overlapSize)
-          : safeText
-        : '';
+      if (nextInBlock) {
+        // safeText terminates cleanly at a PEM BEGIN header, so it is complete for matching
+        snippet = matchRedactedText(safeText);
+        overlapTail = '';
+      } else {
+        // Hold back trailing guardTail chars until the next window (or flush) so split secrets redact whole
+        if (safeText.length > guardTail) {
+          snippet = matchRedactedText(safeText.slice(0, safeText.length - guardTail));
+        }
+        overlapTail = safeText.length > overlapSize ? safeText.slice(-overlapSize) : safeText;
+      }
     } else {
       overlapTail = '';
     }
@@ -1422,6 +1456,15 @@ function createPemChunkSearcher(query, { caseSensitive = false, maxSnippetChars 
     },
     isInPrivateKeyBlock() {
       return inPrivateKeyBlock;
+    },
+    flush() {
+      if (inPrivateKeyBlock || !overlapTail) {
+        overlapTail = '';
+        return null;
+      }
+      const tail = overlapTail;
+      overlapTail = '';
+      return matchRedactedText(tail);
     },
     scanString(str, { stopOnMatch = true } = {}) {
       let found = null;
@@ -1466,8 +1509,33 @@ export async function searchTranscriptWithMeta(
     source.files,
     (lineInfo) => {
       const wasOverflowLine = overflowActiveLine === lineInfo.lineIndex;
+      const savedHeader = overflowHeader;
       overflowActiveLine = -1;
       overflowHeader = null;
+
+      if (
+        (lineInfo.oversized || wasOverflowLine) &&
+        overflowMatchedLine !== lineInfo.lineIndex &&
+        matches.length < probeLimit
+      ) {
+        const tailHit = scanner.flush();
+        if (tailHit !== null) {
+          overflowMatchedLine = lineInfo.lineIndex;
+          const hdr = savedHeader || {
+            stepIndex: lineInfo.lineIndex,
+            source: 'UNKNOWN',
+            type: 'OVERSIZED_LINE',
+            createdAt: null,
+          };
+          matches.push({
+            stepIndex: hdr.stepIndex,
+            source: hdr.source,
+            type: hdr.type,
+            createdAt: hdr.createdAt || null,
+            snippet: tailHit,
+          });
+        }
+      }
       scanner.reset(false);
 
       if (matches.length >= probeLimit) return false;
@@ -1593,6 +1661,17 @@ export async function searchTextFileWithMeta(
     [filePath],
     ({ lineIndex, text, oversized }) => {
       if (oversized || overflowActiveLine === lineIndex) {
+        if (overflowMatchedLine !== lineIndex && matches.length < probeLimit) {
+          const tailHit = scanner.flush();
+          if (tailHit !== null) {
+            overflowMatchedLine = lineIndex;
+            matches.push({
+              artifactName,
+              lineNumber: lineIndex + 1,
+              snippet: tailHit,
+            });
+          }
+        }
         inMultiLinePem = scanner.isInPrivateKeyBlock();
         overflowActiveLine = -1;
         scanner.reset(inMultiLinePem);
@@ -1755,7 +1834,9 @@ export function readRedactedTextSlice(
 
     function flushLongSingleLineChunk() {
       if (pendingLine.length <= LINE_WINDOW_CHARS) return;
-      const flushLen = pendingLine.length - REDACT_TAIL_CHARS;
+      const targetCut = pendingLine.length - REDACT_TAIL_CHARS;
+      const flushLen = findSafeChunkCut(pendingLine, targetCut);
+      if (flushLen <= 0) return;
       const head = pendingLine.slice(0, flushLen);
       pendingLine = pendingLine.slice(flushLen);
 
