@@ -17,6 +17,7 @@ Thumbs.db
 coverage/
 .tmp/
 tmp/
+/REPORTS/
 
 # Environment and local secrets
 .env
